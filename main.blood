@@ -1,7 +1,7 @@
 /// The outside of the player: arguments and the terminal.
 namespace pulse
 
-const VERSION: str = "0.4.0"
+const VERSION: str = "0.5.0"
 const USAGE: str = "pulse $VERSION: plays FLAC files\n\nusage: pulse [FILE or FOLDER]...\n       pulse --jam [--name NAME] [FOLDER]...\n       pulse --join CODE [--name NAME] [FOLDER]...\n\nWithout any, it plays what is in your Music folder. Press ? inside for the keys.\n--jam starts listening together, and --join takes part, on a home or private network.\n"
 /// The time between two pictures while something moves: about 30 a second.
 const FRAME_NS: u64 = 33_000_000
