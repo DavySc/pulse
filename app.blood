@@ -21,6 +21,8 @@ pub linear struct App {
     quit: bool = false
     /// The track heard at the last look, to see it change.
     heard: Option<u64> = .None
+    /// Where the volume is remembered; empty if nowhere.
+    volume_file: str = ""
     /// Where `draw` put things, for the mouse.
     place: Place = Place {}
 }
@@ -41,6 +43,20 @@ pub fn App.close(move a: App) needs { std.sys.Fs, WaveOut } {
     let App { player, waveform, .. } = move a
     player.close()
     waveform.close()
+}
+
+/// Takes the volume from `file`, and keeps it there from now on.
+pub fn App.remember_volume(mut a: App, file: str) needs { std.sys.Fs, WaveOut } {
+    a.volume_file = file.clone()
+    if load_volume(file) is .Some(v) { a.player.set_volume(v.percent, v.muted) }
+}
+
+/// Saved at once and not at the end, since closing the window ends the program without warning.
+fn App.set_volume(mut a: App, percent: u64, muted: bool) needs { std.sys.Fs, WaveOut } {
+    let was = Volume { percent: a.player.volume, muted: a.player.muted }
+    a.player.set_volume(percent, muted)
+    let now = Volume { percent: a.player.volume, muted: a.player.muted }
+    if now != was { save_volume(a.volume_file, now) }
 }
 
 /// The track in the selected row.
@@ -167,9 +183,9 @@ fn App.command(mut a: App, code: u32) needs { std.sys.Fs, WaveOut } {
         'L' => a.seek_by(30),
         'n' => a.player.next(a.library),
         'p' => a.player.previous(a.library),
-        '+' | '=' => a.player.set_volume(a.player.volume + 5, false),
-        '-' | '_' => a.player.set_volume(a.player.volume.saturating_sub(5), false),
-        'm' => a.player.set_volume(a.player.volume, !a.player.muted),
+        '+' | '=' => a.set_volume(a.player.volume + 5, false),
+        '-' | '_' => a.set_volume(a.player.volume.saturating_sub(5), false),
+        'm' => a.set_volume(a.player.volume, !a.player.muted),
         's' => {
             a.player.shuffled = !a.player.shuffled
             a.player.arrange(a.library.tracks.len(), std.perf.now_ns())
