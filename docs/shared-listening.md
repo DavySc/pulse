@@ -351,7 +351,8 @@ result over about 20 blocks.
 | up to 100 ms | leave out or double one sample in each block of 20 ms, so 1 in 882 at 44,100 Hz |
 | more | jump, with a very short fade |
 
-**Measured:** this held two cards that were 500 millionths apart, five times what is common, within 2 to 3 ms. Without
+**Measured:** this held two cards that were 500 millionths apart, where two common ones differ by 200 at most, within
+4 ms on an even line. Without
 it they were 21.5 ms apart after 45 seconds. An earlier draft allowed 1 in 2,000 samples. That is 500 millionths, and
 could only just keep up with such a pair, never catch up.
 
