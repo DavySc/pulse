@@ -79,8 +79,7 @@ try {
     Rename-Item $zip.FullName $next
     Set-Content $sums "$($good.Substring(0, 64))  $next"
     Copy-Item $script (Join-Path $root 'real.ps1')
-    $log = Join-Path $root 'log.txt'
-    Set-Content $script "Set-Content '$log' started; Start-Sleep 3; try { & '$root\real.ps1' -Dir '$dir' -Source '$url' -Now *>> '$log' } catch { `$_ | Out-String | Add-Content '$log' }; Set-Content '$mark' yes"
+    Set-Content $script "Start-Sleep 3; & '$root\real.ps1' -Dir '$dir' -Source '$url' -Now; Set-Content '$mark' yes"
     $env:PULSE_NO_UPDATE = '1'
     cmd /c "`"$exe`" `"$music`" >nul 2>nul"
     Start-Sleep 6
@@ -89,18 +88,6 @@ try {
     cmd /c "`"$exe`" `"$music`" >nul 2>nul"
     Assert (-not (Test-Path $mark)) 'pulse does not wait for the update'
     for ($i = 0; $i -lt 200 -and -not (Test-Path $mark); $i++) { Start-Sleep -Milliseconds 200 }
-    Write-Host "marker: $(Test-Path $mark); note: $(Get-Content $note); log: $(Get-Content $log -ErrorAction SilentlyContinue)"
-    # DIAG
-    foreach ($m in 'detached') {
-        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class D { [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct SI { public int cb; public string a,b,c; public int d,e,f,g,h,i,j,k; public short l,m; public IntPtr n,o,p,q; } [StructLayout(LayoutKind.Sequential)] public struct PI { public IntPtr a,b; public int c,d; } [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool CreateProcess(string a, string b, IntPtr c, IntPtr d, bool e, uint f, IntPtr g, string h, ref SI i, out PI j); }'
-        foreach ($flag in 8, 0x8000000) {
-            Remove-Item $log -ErrorAction SilentlyContinue
-            $si = New-Object D+SI; $si.cb = [Runtime.InteropServices.Marshal]::SizeOf($si); $pi = New-Object D+PI
-            $made = [D]::CreateProcess("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"Set-Content '$log' begin; `$x = & '$exe' --version; Add-Content '$log' ('got ' + `$x)`"", 0, 0, $false, $flag, 0, $env:SystemRoot, [ref]$si, [ref]$pi)
-            Start-Sleep 8
-            Write-Host "flag $flag made ${made}: $(Get-Content $log -ErrorAction SilentlyContinue)"
-        }
-    }
     Assert ((Test-Path $mark) -and (Get-Content $note) -eq "Updated from $version to 99.0.0.") 'pulse updates itself after it has ended'
 
     Set-Content (Join-Path $settings 'volume.txt') '70'

@@ -23,7 +23,9 @@ fn start_update() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     options.stdin = .Null
     options.stdout = .Null
     options.stderr = .Null
-    options.detached = true
+    // Outside pulse's group it lives on when pulse ends. Not `detached`: that is without any console, where
+    // Windows PowerShell does nothing at all; like this it gets a hidden one of its own.
+    options.own_group = false
     let child = try { Option.Some(std.sys.spawn_io(c, options)?) } catch { std.sys.IoError { .. } => .None }
     if move child is .Some(p) {
         if move p.detach() is .Err { error } {
