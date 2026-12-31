@@ -1,0 +1,147 @@
+namespace pulse
+
+fn song_file(path: str, title: str) needs { std.sys.Fs } fails { std.sys.IoError, flac.Error } {
+    let song = flac.encode(flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 }, some_sound(3000, 16))?
+    let tag = "TITLE=$title"
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(song.view_of()[0..4])
+    file.push_byte(0)
+    file.push_bytes(song.view_of()[5..42])
+    file.push_byte(0x84)
+    file.push_u24_be((12 + tag.len()).to_u32())
+    file.push_u32_le(0)
+    file.push_u32_le(1)
+    file.push_u32_le(tag.len().to_u32())
+    file.push_str(tag)
+    file.push_bytes(song.view_of()[42..])
+    std.sys.Fs.write(path, file.into_vec())?
+}
+
+/// Something happened in the folders, and a look at them follows, in many small steps.
+fn look(mut a: App) -> u64 needs { std.sys.Fs } {
+    a.refresh.changed(1)
+    let steps: u64 = 0
+    while a.refresh.due != 0 || a.refresh.busy() {
+        steps += 1
+        a.look_around(100_000_000_000 + steps * 100_000_000)
+        if steps > 100_000 { break }
+    }
+    steps
+}
+
+fn titles(a: App) -> str { std.text.join([a.library.get(t.title).clone() for t in a.library.tracks], " ") }
+fn title_of(a: App, track: u64) -> str { a.library.get(a.library.tracks[track].title) }
+fn put_away(move a: App) needs { std.sys.Fs } {
+    let App { player, waveform, .. } = move a
+    finish(move player)
+    waveform.close()
+}
+
+fn shelf() -> App needs { std.sys.Fs } fails { std.sys.IoError, flac.Error } {
+    std.sys.Fs.make_dir_all("m/one")?
+    std.sys.Fs.make_dir_all("m/two")?
+    for (path, title) in [("m/one/1.flac", "A"), ("m/one/2.flac", "B"), ("m/two/1.flac", "C"), ("m/two/2.flac", "D")] { song_file(path, title)? }
+    let l = Library.new()
+    l.scan("m")?
+    l.sort()
+    App.new(move l, ["m"])
+}
+
+test "songs that come, go and change are followed" {
+    provide { std.sys.MemFs } {
+        let a = shelf()?
+        defer put_away(move a)
+        assert titles(a) == "A B C D"
+        let _ = look(mut a)
+        assert titles(a) == "A B C D" && a.news == ""
+        // A new folder with a song, one song gone, and one with another title.
+        std.sys.Fs.make_dir_all("m/three/deep")?
+        song_file("m/three/deep/x.flac", "E")?
+        std.sys.Fs.remove("m/one/1.flac")?
+        song_file("m/two/1.flac", "Another title")?
+        let _ = look(mut a)
+        assert titles(a) == "E B Another title D"
+        assert a.news == "1 song added, 1 gone"
+        // What is not FLAC is looked at once, and then left alone until it changes.
+        std.sys.Fs.write("m/one/no.flac", b"not that at all, but long enough to be looked at")?
+        let _ = look(mut a)
+        assert a.library.tracks.len() == 4 && a.refresh.refused.len() == 1
+        song_file("m/one/no.flac", "F")?
+        let _ = look(mut a)
+        assert a.library.tracks.len() == 5
+    }
+}
+
+test "the selection, the queue and what plays stay where they are" {
+    provide { std.sys.MemFs } {
+        let a = shelf()?
+        defer put_away(move a)
+        a.select_track(2)
+        a.player.enqueue(0, 3)
+        a.player.enqueue(1, 0)
+        // B plays.
+        a.player.at = 1
+        a.player.state = .Playing
+        a.player.segments.push(Segment { frame: 0, track: 1, sample: 0, at: 1, queued: false })
+        a.heard = .Some(1)
+        song_file("m/one/0.flac", "New")?
+        std.sys.Fs.remove("m/one/1.flac")?
+        // Its file is gone, but it goes on.
+        std.sys.Fs.remove("m/one/2.flac")?
+        let _ = look(mut a)
+        assert a.library.tracks.len() == 4
+        assert title_of(a, a.selected_track() ?? 9) == "C"
+        assert title_of(a, a.heard ?? 9) == "B"
+        assert title_of(a, a.player.segments[0].track) == "B"
+        assert title_of(a, a.player.order[a.player.at].to_u64()) == "B"
+        // A was in the queue and is gone; D is still there.
+        assert a.player.queue.len() == 1 && title_of(a, a.player.queue[0]) == "D"
+        // When it has ended, it goes too.
+        a.player.segments[0] = Segment { frame: 0, track: a.player.queue[0], sample: 0, at: 0, queued: true }
+        a.player.at = 0
+        a.heard = .Some(a.player.queue[0])
+        a.refresh.song_ended(5)
+        let _ = look(mut a)
+        assert a.library.tracks.len() == 3
+        assert title_of(a, a.heard ?? 9) == "D"
+    }
+}
+
+test "a drive that is pulled out does not empty the list" {
+    provide { std.sys.MemFs } {
+        let a = shelf()?
+        defer put_away(move a)
+        std.sys.Fs.rename("m", "elsewhere")?
+        let _ = look(mut a)
+        assert a.library.tracks.len() == 4
+        std.sys.Fs.rename("elsewhere", "m")?
+        std.sys.Fs.remove_tree("m/two")?
+        let _ = look(mut a)
+        assert titles(a) == "A B"
+    }
+}
+
+test "a shuffled order goes on, with the new songs in what is still to come" (seed: u64) {
+    let p = Player { shuffled: true }
+    p.arrange(20, 1)
+    p.at = 7
+    p.shuffled = true
+    p.arrange(20, seed + 3)
+    p.at = 5
+    let before = p.order.clone()
+    // The first three are gone, all others move up, and five are new.
+    let moved: Vec<Option<u64>> = [if i < 3 { Option<u64>.None } else { .Some(i - 3) } for i in 0..20u64]
+    let current = before[5].to_u64()
+    p.relocate(moved, 22, seed)
+    assert p.order.len() == 22
+    let all: Set<u32> = Set.new()
+    for t in p.order { let _ = all.insert(t) }
+    assert all.len() == 22
+    if current >= 3 {
+        assert p.order[p.at].to_u64() == current - 3
+        for i in 0..p.at + 1 { assert p.order[i] < 17 }
+    }
+    let kept = [t for t in p.order if t < 17]
+    assert kept == [t - 3 for t in before if t >= 3]
+    provide { std.sys.MemFs } { finish(move p) }
+}

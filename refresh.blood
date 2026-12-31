@@ -1,0 +1,189 @@
+/// Keeps the library as the folders are: songs that come, go or change while pulse runs. Windows says when something
+/// happened in a folder. Then all of it is looked through again, a little at a time, so that the music goes on.
+namespace pulse
+
+/// Windows' word that something changed somewhere under a folder, but not what.
+extern service FolderWatch {
+    fn first(@ptr path: [u16], under: i32, what: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn next(h: u64) -> i32 = "FindNextChangeNotification"
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn close(h: u64) -> i32 = "FindCloseChangeNotification"
+}
+
+const NO_WATCH: u64 = 0xffff_ffff_ffff_ffff
+/// Names of files and folders, sizes, and times of writing.
+const WATCH_WHAT: u32 = 0x1b
+/// Quiet for this long, or going on for that long, and then it is looked at.
+const QUIET_NS: u64 = 1_000_000_000
+const RESTLESS_NS: u64 = 10_000_000_000
+/// How often to look at a folder that Windows cannot watch, such as on some network drives.
+const LOOK_NS: u64 = 30_000_000_000
+/// How often to ask whether something happened, when nothing else goes on.
+const ASK_NS: u64 = 500_000_000
+/// The time it may take between two pictures.
+const REFRESH_BUDGET_NS: u64 = 3_000_000
+
+@derive(Copy, Eq)
+struct FileMark { len: u64, modified: i64 }
+
+pub struct Refresh {
+    /// The folders that pulse was started with. A file that was asked for by name is not watched.
+    roots: Vec<str> = []
+    watches: Vec<u64> = []
+    /// When to look, 0 if there is no need; and when the first of the changes since the last look was.
+    due: u64 = 0
+    since: u64 = 0
+    look: Option<Look> = .None
+    /// A song that is gone from the folders is still playing.
+    leftover: bool = false
+    /// Files that are named .flac but are not, so that they are not read again each time.
+    refused: Map<str, FileMark>
+}
+
+/// A look through the folders that is under way.
+struct Look {
+    todo: Vec<str>
+    /// Where each track is, by its path, and whether its file was seen as it was.
+    known: Map<str, u64>
+    seen: Vec<bool>
+    /// Files that are new or changed, and what was read of them.
+    fresh: Vec<str> = []
+    read: Library
+    /// Something could not be read just now, such as a file that is still being copied.
+    again: bool = false
+}
+
+pub fn Refresh.new(roots: Vec<str>) -> Refresh { Refresh { roots: roots.clone(), refused: Map.new() } }
+
+pub fn Refresh.start(mut r: Refresh, now: u64) needs { FolderWatch } {
+    for root in r.roots {
+        let path: Vec<u16> = std.utf16.utf8_to_utf16(root.replace("/", "\\"))
+        path.push(0)
+        r.watches.push(FolderWatch.first(path, 1, WATCH_WHAT))
+    }
+    // One look in any case, for what happened while the folders were read.
+    if !r.roots.is_empty() { r.due = now + 2 * QUIET_NS }
+}
+
+pub fn Refresh.close(mut r: Refresh) needs { FolderWatch } {
+    for h in r.watches { if h != NO_WATCH { let _ = FolderWatch.close(h) } }
+    r.watches.clear()
+}
+
+pub fn Refresh.busy(r: Refresh) -> bool { r.look is .Some(_) }
+
+/// Asks Windows whether something happened.
+pub fn Refresh.ask(mut r: Refresh, now: u64) needs { FolderWatch } {
+    for h in r.watches {
+        if h == NO_WATCH || FolderWatch.wait(h, 0) != 0 { continue }
+        let _ = FolderWatch.next(h)
+        r.changed(now)
+    }
+}
+
+/// Something happened: look when it has been quiet for a while.
+fn Refresh.changed(mut r: Refresh, now: u64) {
+    if r.since == 0 { r.since = now }
+    r.due = std.num.min(now + QUIET_NS, r.since + RESTLESS_NS)
+}
+
+/// Another song plays: one that stayed only for that can go now.
+pub fn Refresh.song_ended(mut r: Refresh, now: u64) { if r.leftover { r.changed(now) } }
+
+/// Goes on with looking, for `budget` nanoseconds. Gives the new library when it is done and something is different.
+/// `in_use` are the tracks that play now, which stay for as long as they do.
+pub fn Refresh.step(mut r: Refresh, l: Library, in_use: Vec<u64>, now: u64, budget: u64) -> Option<Library> needs { std.sys.Fs } {
+    if r.look is .None {
+        if r.due == 0 || now < r.due { return .None }
+        r.due = 0
+        r.since = 0
+        let known: Map<str, u64> = Map.new()
+        for i in 0..l.tracks.len() { known.insert(l.path(i), i) }
+        r.look = .Some(Look { todo: r.roots.clone(), known: move known, seen: Vec.filled(l.tracks.len(), false), read: Library.new() })
+    }
+    let until = std.perf.now_ns() + budget
+    let .Some(k) = std.mem.replace(mut r.look, .None) else { return .None }
+    while std.perf.now_ns() < until {
+        if k.todo.len() > 0 { r.look_in(mut k, l) }
+        else if k.fresh.len() > 0 { r.read_one(mut k) }
+        else { return r.finish(move k, l, in_use, now) }
+    }
+    r.look = .Some(move k)
+    .None
+}
+
+fn mark_of(s: std.sys.Stat) -> FileMark { FileMark { len: s.len, modified: s.modified.ns } }
+
+fn Refresh.look_in(mut r: Refresh, mut k: Look, l: Library) needs { std.sys.Fs } {
+    let dir = k.todo.pop() ?? return
+    let listed = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(entries) = listed else {
+        // A drive that was pulled out, or a folder that is locked: what was in there stays in the list.
+        for i in 0..l.tracks.len() { if "${l.get(l.tracks[i].dir)}/".starts_with("$dir/") { k.seen[i] = true } }
+        return
+    }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { k.todo.push(move path) }
+        else if is_flac(e.name) {
+            let s = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(stat) = s else { continue }
+            let mark = mark_of(stat)
+            if find_in(k.known, path) is .Some(i) && l.tracks[i].mark == mark { k.seen[i] = true }
+            else if (try { r.refused.get(path)? == mark } catch { NotFound {} => false }) { continue }
+            else { k.fresh.push(move path) }
+        }
+    }
+}
+
+fn find_in(m: Map<str, u64>, k: str) -> Option<u64> { try { Option.Some(m.get(k)?) } catch { NotFound {} => .None } }
+
+fn Refresh.read_one(mut r: Refresh, mut k: Look) needs { std.sys.Fs } {
+    let path = k.fresh.pop() ?? return
+    match k.read.add(std.path.parent(path) ?? ".", std.path.file_name(path) ?? path.clone()) {
+        .Yes => (),
+        .NotFlac => {
+            let s = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+            if s is .Some(stat) { r.refused.insert(move path, mark_of(stat)) }
+        },
+        .Unreadable => {
+            // What was known of it stays.
+            k.again = true
+            if find_in(k.known, path) is .Some(i) { k.seen[i] = true }
+        },
+    }
+}
+
+fn Refresh.finish(mut r: Refresh, move k: Look, l: Library, in_use: Vec<u64>, now: u64) -> Option<Library> {
+    r.leftover = false
+    if k.again { r.due = now + 5 * QUIET_NS }
+    else if r.due == 0 && r.watches.contains(NO_WATCH) { r.due = now + LOOK_NS }
+    let fresh: Set<str> = Set.new()
+    for i in 0..k.read.tracks.len() { let _ = fresh.insert(k.read.path(i)) }
+    let same = k.read.tracks.is_empty()
+    let out = Library.new()
+    for i in 0..l.tracks.len() {
+        if !k.seen[i] {
+            // A song that plays stays until it has ended, unless the file has only changed.
+            let stays = in_use.contains(i) && !fresh.contains(l.path(i))
+            if !stays {
+                same = false
+                continue
+            }
+            r.leftover = true
+        }
+        out.copy_track(l, l.tracks[i])
+    }
+    if same { return .None }
+    for t in k.read.tracks { out.copy_track(k.read, t) }
+    out.bad = l.bad
+    out.sort()
+    .Some(move out)
+}
+
+/// Where each track of `l` is in `next`, by its file.
+fn moved_to(l: Library, next: Library) -> Vec<Option<u64>> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..next.tracks.len() { at.insert(next.path(i), i) }
+    [find_in(at, l.path(i)) for i in 0..l.tracks.len()]
+}

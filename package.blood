@@ -1,10 +1,10 @@
 /// `pulse`: a FLAC player for the terminal.
 Package {
     name: "pulse"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "pulse.main"
     ffi: Ffi {
-        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory"]
+        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory", "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "WaitForSingleObject"]
         windows: Link { libs: ["winmm", "libvcruntime"] }
     }
     deps: [

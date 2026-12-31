@@ -42,6 +42,8 @@ The mouse works too: click the bar to seek, click a song twice to play it.
 - The queue plays first, then the album or the shuffle goes on where it was.
 - pulse starts where it was, paused, with the same queue: press space to go on. A single song that was asked for by
   name plays at once, and leaves that place alone.
+- Songs that are added, changed or removed while pulse runs show up by themselves within seconds. A song that plays
+  goes on to its end, even if its file is gone.
 - ReplayGain needs tags in the files, which programs such as foobar2000 can add. Songs without them, and all songs
   when it is off, are played exactly as they are in the file.
 
@@ -64,6 +66,7 @@ tests and publishes it (`.github/workflows/build.yml`), and installed copies pic
 
 - `stream.blood`: finds frames, decodes, seeks to an exact sample, skips damage
 - `library.blood`: tags, folders, order
+- `refresh.blood`: following what changes in the folders
 - `device.blood`: the sound card
 - `player.blood`: the queue, and songs that follow each other without a gap
 - `cover.blood`, `waveform.blood`: the picture, and the shape of the song in the seek bar

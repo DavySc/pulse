@@ -21,6 +21,8 @@ pub struct Track {
     /// What ReplayGain says to multiply the sound with; 0 if it says nothing.
     track_gain: f32
     album_gain: f32
+    /// What the file was like when it was read, to see that it has changed.
+    mark: FileMark
 }
 
 pub struct Library {
@@ -108,20 +110,26 @@ fn clean(s: str) -> str {
     out
 }
 
-/// Adds one file; counts it as bad if it is not FLAC.
-pub fn Library.add(mut l: Library, dir: str, file: str) needs { std.sys.Fs } {
+/// What became of adding a file. One that cannot be read now may be all right later.
+@derive(Copy, Eq)
+enum Added { Yes, NotFlac, Unreadable }
+
+/// Adds one file; counts it as bad if it is not FLAC, or cannot be read.
+pub fn Library.add(mut l: Library, dir: str, file: str) -> Added needs { std.sys.Fs } {
     let done = try {
         let fd = std.sys.Fs.open(std.path.join(dir, file), .Read)?
         defer std.sys.Fs.close_quiet(move fd)
+        let mark = mark_of(std.sys.Fs.stat_fd(fd)?)
         let f = read_layout(fd, mut l.buf)?
         fetch(fd, f.tags_at, std.num.min(f.tags_len, TAGS_MAX), mut l.buf)?
-        l.push(dir, file, f, read_tags(l.buf))
-        true
-    } catch { std.sys.IoError { .. } | NotFlac {} => false }
-    if !done { l.bad += 1 }
+        l.push(dir, file, f, read_tags(l.buf), mark)
+        Added.Yes
+    } catch { std.sys.IoError { .. } => .Unreadable, NotFlac {} => .NotFlac }
+    if done != .Yes { l.bad += 1 }
+    done
 }
 
-fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
+fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags, mark: FileMark) {
     let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
     if t.title.is_empty() { t.title = clean(file[0..file.len() - 5]) }
     if t.artist.is_empty() { t.artist = if t.album_artist.is_empty() { "Unknown artist" } else { t.album_artist.clone() } }
@@ -145,9 +153,29 @@ fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
         seconds
         track_gain: t.track_gain
         album_gain: t.album_gain
+        mark
     }
     l.tracks.push(track)
     l.seconds += seconds.to_u64()
+}
+
+/// The album is mostly by the same artist, and then it is the same span, which is how that is seen.
+fn Library.keep_other(mut l: Library, s: str, artist: std.ffi.TextSpan) -> std.ffi.TextSpan { if l.text.get(artist) == s { artist } else { l.text.push(s) } }
+
+/// Takes over a track from another library.
+fn Library.copy_track(mut l: Library, from: Library, t: Track) {
+    let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
+    let n = Track {
+        dir: l.keep(from.get(t.dir), if last is .Some(p) { .Some(p.dir) } else { .None })
+        file: l.text.push(from.get(t.file))
+        title: l.text.push(from.get(t.title))
+        artist: l.keep(from.get(t.artist), if last is .Some(p) { .Some(p.artist) } else { .None })
+        album: l.keep(from.get(t.album), if last is .Some(p) { .Some(p.album) } else { .None })
+        ..t
+    }
+    n.album_artist = l.keep_other(from.get(t.album_artist), n.artist)
+    l.tracks.push(n)
+    l.seconds += t.seconds.to_u64()
 }
 
 fn is_flac(name: str) -> bool {
@@ -157,7 +185,7 @@ fn is_flac(name: str) -> bool {
 /// Adds a file, or every FLAC file in and under a folder.
 pub fn Library.scan(mut l: Library, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.stat(path)?.kind is .File {
-        l.add(std.path.parent(path) ?? ".", std.path.file_name(path) ?? path.clone())
+        let _ = l.add(std.path.parent(path) ?? ".", std.path.file_name(path) ?? path.clone())
         return
     }
     let todo: Vec<str> = [path.clone()]
@@ -166,7 +194,7 @@ pub fn Library.scan(mut l: Library, path: str) needs { std.sys.Fs } fails { std.
         // A folder that may not be opened is passed over; the rest of the library still loads.
         for e in std.sys.Fs.list(dir) ?? [] {
             if e.kind is .Dir { todo.push(std.path.join(dir, e.name)) }
-            else if is_flac(e.name) { l.add(dir, e.name) }
+            else if is_flac(e.name) { let _ = l.add(dir, e.name) }
         }
     }
 }
