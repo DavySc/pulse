@@ -1,6 +1,6 @@
 /// The decisions in a jam, and nothing else: no network, no clock, no sound. The host's are in `Jam`, a guest's in
 /// `Seat`. The rules are explained in `docs/shared-listening.md` and stated in `spec/Jam.tla`; the tests go through
-/// every order of events with the very code that is here. The player does not use it yet.
+/// every order of events with the very code that is here.
 namespace pulse
 
 /// A set of members, one bit for each. The host is bit 0.

@@ -5,7 +5,7 @@ forms that a program can search through. Both go through *every* order of events
 
 | | [`Jam.tla`](Jam.tla) | [`jam_rules.blood`](../jam_rules.blood) and its tests |
 |---|---|---|
-| Checks | the design | the code that will decide in a jam |
+| Checks | the design | the code that decides in a jam |
 | With | TLA+ and its checker TLC | Blood's own `verify` package |
 | Run | `python3 spec/check.py` (needs Java) | `blood test -k jam:` |
 
@@ -28,15 +28,20 @@ Always, in the end:
 ## How far to trust it
 
 - It holds for a host and two guests, two or three songs, and at most one key press and one broken connection for each
-  guest. Nine situations are gone through, not all of them at once. It is no proof for larger jams.
+  guest. The nine situations (eleven in Blood) are gone through, not all of them at once. It is no proof for larger jams.
 - Each of the 11 rules in `Jam.tla` was left out once, and each time something went wrong. In Blood, nine mistakes in
   how the rules are used are planted by the tests and found.
 - **Not in it:** time, clocks, sound, slow lines, parts of songs, `seek`, `back`, `play`, `move` and `remove`, coming
   back into a jam one has left, the invite code, and members who send what they should not.
-- The Blood tests check the decisions. The code that will send the messages does not exist yet.
+- The Blood tests check the decisions, and `jam.blood` uses that same code. What is around it, the messages and the
+  songs, is tested in `jam_tests.blood` by playing whole jams, not by going through every order.
+- The player does not come back by itself yet after a lost connection; the rules already cover it.
 - Fairness is assumed: what a program can keep doing, it does in the end. About people nothing is assumed.
 
 ## What came out of it
+
+A song begins when its start is there, but may only outlive its owner's leaving when all of it is. Both forms keep
+those apart.
 
 Three rules that the design did not have:
 
@@ -50,5 +55,5 @@ Three rules that the design did not have:
 And two choices that were open: someone whose connection is lost is *not waited for*, and what comes from someone the
 host has given up on is refused.
 
-One thing to settle with real lines: the checks only let waiting end when nothing else can help. A clock of 8 seconds
-does not know that, and would also pass over a song that is merely slow to arrive.
+The checks only let waiting end when nothing else can help. In the player that is a matter of clocks: 8 seconds without
+anything of the song coming in, or 60 in all.
