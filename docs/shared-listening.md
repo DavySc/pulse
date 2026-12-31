@@ -314,13 +314,13 @@ were choices that had to be made for it.
 repeats a request after coming back, while the first one still arrives late.
 
 **What this says nothing about:** larger jams; time, clocks and sound; songs that have partly arrived; `seek`, `back`,
-`play`, `move` and `remove`; the invite code; members who send what they should not. 
+`play`, `move` and `remove`; the invite code; members who send what they should not.
 
 **Clocks that end waiting too early.** In both, waiting ends only when nothing else can help. A real clock does not know
 that. So I changed one condition in a copy of `Jam.tla`, to let waiting end at *any* moment. The rules about what must
-never happen still held in five of the nine situations: leaving, a song that two have, coming late, the host ending it,
-and being stuck. The four larger ones were not finished when this was written, and what must come in the end was not
-looked at in this form. So the lengths of time in section 3.7 can be chosen by feel, as far as this shows: a clock that
+never happen still held in eight of the nine situations. The ninth, where both guests press a key, was too large to
+finish in 25 minutes; with only one of them pressing, either one, they held. What must come *in the end* was not looked
+at in this form. So the lengths of time in section 3.7 can be chosen by feel, as far as this shows: a clock that
 is set badly costs a song or a moment of silence, and gives nobody a song they should not have.
 
 ### 3.9 Versions
