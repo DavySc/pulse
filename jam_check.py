@@ -1,5 +1,5 @@
 # Goes through a jam with two whole copies of pulse in two Windows consoles, over the real network of this computer.
-# python jam_check.py PROGRAM
+# python jam_check.py PROGRAM [SERVER [refuse]]     with a server, over the relay there; its password is in PULSE_RELAY_PASSWORD
 import os, re, shutil, sys, tempfile, time
 from console import Pulse, song, wait
 
@@ -7,7 +7,22 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     at = lambda *x: os.path.join(d, *x)
     for i, t in enumerate(["Low Tide", "Lantern"]): song(at("anna"), i + 1, t, "Ada", "Harbour")
     for i, t in enumerate(["Moss", "Fern"]): song(at("bram"), i + 11, t, "Birch", "Understory")
-    a = Pulse(at("A"), "--jam", "--name", "Anna", at("anna"))
+    if len(sys.argv) > 2:
+        a = Pulse(at("A"), "--online", "--server", sys.argv[2], "--name", "Anna", at("anna"))
+        wait(a, "The password of the relay")
+        if sys.argv[3:] == ["refuse"]:
+            # Its certificate is not trusted here, so not even the password may go there.
+            a.press(os.environ["PULSE_RELAY_PASSWORD"] + "\r")
+            wait(a, "the server is gone")
+            assert "PULSE-" not in a.text() and not os.path.exists(at("A", "pulse", "server.txt"))
+            sys.exit(0)
+        a.press("not-the-password\r")
+        wait(a, "that is not the password")
+        a = Pulse(at("A"), "--online", "--server", sys.argv[2], "--name", "Anna", at("anna"))
+        wait(a, "The password of the relay")
+        a.press(os.environ["PULSE_RELAY_PASSWORD"] + "\r")
+    else:
+        a = Pulse(at("A"), "--jam", "--name", "Anna", at("anna"))
     wait(a, "Friends join with")
     code = re.search("PULSE-[0-9A-Z-]+", a.text())[0]
     b = Pulse(at("B"), "--join", code, "--name", "Bram", at("bram"))
