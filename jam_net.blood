@@ -205,6 +205,7 @@ pub fn Ports.pump(mut n: Ports, mut p: Party, now: f64) needs { std.sys.Net, std
 fn why_not(no: str) -> str {
     if no == "no_room" { "there is no jam with this code any more" } else if no == "busy" { "the host does not answer" }
     else if no == "full" { "the server has no room, or has passed on enough for today" } else if no == "version" { "the server has another version" }
+    else if no == "certificate" { "the server cannot prove that it is the one you mean, so nothing was sent to it" }
     else if no == "password" { "that is not the password of the server" } else if no == "web" { "there is no relay for pulse at that address" } else { "the server said no" }
 }
 
@@ -294,6 +295,8 @@ fn Detour.go(mut d: Detour, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.
     if std.mem.replace(mut d.tls, .None) is .Some(t) {
         t.go(mut raw_in, mut raw_out, mut d.web_out, mut d.web_in)
         secured = !(t.step is .Ended)
+        // 0x8009.... is what Windows says when the certificate is not right, or not for this name.
+        if !secured && !d.through && t.error != 0 { d.no = "certificate" }
         if std.mem.replace(mut d.tls, .Some(move t)) is .Some(old) { old.close() }
     } else {
         d.web_in.push_bytes(raw_in)

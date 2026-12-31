@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         if sys.argv[3:] == ["refuse"]:
             # Its certificate is not trusted here, so not even the password may go there.
             a.press(os.environ["PULSE_RELAY_PASSWORD"] + "\r")
-            wait(a, "the server is gone")
+            wait(a, "cannot prove that it is the one you mean")
             assert "PULSE-" not in a.text() and not os.path.exists(at("A", "pulse", "server.txt"))
             sys.exit(0)
         a.press("not-the-password\r")

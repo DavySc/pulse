@@ -49,9 +49,10 @@ jobs:
           Start-Process .\caddy\caddy.exe -ArgumentList 'run' -RedirectStandardError caddy.log
           for ($i = 0; $i -lt 60 -and -not (Test-Path "$env:APPDATA\Caddy\pki\authorities\local\root.crt"); $i++) { Start-Sleep -Milliseconds 500 }
           Start-Sleep 3
+          Get-NetTCPConnection -State Listen -LocalPort 443, 7858 | Format-Table LocalAddress, LocalPort | Out-Host
           # Not trusted yet: pulse has to refuse.
           python jam_check.py .\pulse.exe jam.test.lan refuse
-          if ($LASTEXITCODE -ne 0) { throw 'a certificate that nobody trusts was taken' }
+          if ($LASTEXITCODE -ne 0) { Get-Content caddy.log, relay.log -Tail 20; throw 'a certificate that nobody trusts was not refused as such' }
           certutil -addstore -f Root "$env:APPDATA\Caddy\pki\authorities\local\root.crt" | Out-Null
           python jam_check.py .\pulse.exe jam.test.lan
           if ($LASTEXITCODE -ne 0) { Get-Content caddy.log, relay.log -Tail 30; exit 1 }
