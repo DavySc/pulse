@@ -1,4 +1,4 @@
-"""Tries every order of events in a small version of the shared listening protocol (docs/shared-listening.md).
+"""Tries every order of events in a small version of the shared listening protocol (docs/shared-listening.md, section 3.6).
 
     python3 docs/shared-listening-model.py          # every case, side by side
 
