@@ -53,6 +53,7 @@ struct JamModel {
     stick: u8 = 0
     end: bool = false
     slip: JamSlip = .None
+    careful: bool = false
 }
 
 fn bit(g: u8) -> u8 { 2u8 << g }
@@ -283,6 +284,31 @@ fn JamModel.guest(m: JamModel, mut w: JamWorld, a: JamStep) -> bool {
     true
 }
 
+/// Whether a step is out of the question at a glance, which saves trying it on a copy of everything.
+fn JamModel.is_idle(m: JamModel, w: JamWorld, a: JamStep) -> bool {
+    match a {
+        .Ends => w.over || !w.host.shown.started || !w.host.shown.playing,
+        .Waited => w.over || w.host.shown.started || w.host.shown.queue.is_empty(),
+        .End => !m.end || w.over,
+        .Handle { g } => w.guests[g.to_u64()].up.is_empty(),
+        .Notice { g } => !w.guests[g.to_u64()].cut,
+        .GiveUp { g } => (w.host.lost & bit(g)) == 0,
+        .Hear { g } => w.guests[g.to_u64()].down.is_empty(),
+        .HostGets { g } => w.guests[g.to_u64()].going.is_empty(),
+        .Gets { g } => w.guests[g.to_u64()].coming.is_empty(),
+        .Out { g } | .Return { g } => !(w.guests[g.to_u64()].seat.place is .Lost),
+        .Join { g } => !w.guests[g.to_u64()].may_join,
+        .Skip { g } | .Pause { g } | .Add { g, .. } => w.guests[g.to_u64()].presses == 0,
+        .Break { g } => w.guests[g.to_u64()].breaks == 0,
+        .Leave { g } => (m.leave & bit(g)) == 0,
+        .Stick { g } => (m.stick & bit(g)) == 0,
+        .Report { g } => !(w.guests[g.to_u64()].seat.place is .In) || w.guests[g.to_u64()].seat.shown.queue.is_empty()
+            || w.guests[g.to_u64()].seat.told == w.guests[g.to_u64()].seat.shown.queue[0].id,
+        .HostSends { g } => m.to_send(w, g, false) is .None,
+        .Sends { g } => m.to_send(w, g, true) is .None,
+    }
+}
+
 fn all_steps(songs: u64) -> Vec<JamStep> {
     let out: Vec<JamStep> = [.Ends, .Waited, .End]
     for g in 0u8..2 {
@@ -320,8 +346,14 @@ impl verify.Model<JamWorld, JamStep> for JamModel {
     }
     fn actions(m: Self, s: JamWorld, mut out: Vec<JamStep>) {
         for a in all_steps(m.owners.len()) {
+            // Trying everything is how a step that was wrongly ruled out would show.
+            let idle = m.is_idle(s, a)
+            if idle && !m.careful { continue }
             let w = s.clone()
-            if m.apply(mut w, a) { out.push(a) }
+            if m.apply(mut w, a) {
+                assert !idle
+                out.push(a)
+            }
         }
     }
     fn step(m: Self, s: JamWorld, a: JamStep) -> Option<JamWorld> {
@@ -423,7 +455,12 @@ fn slip(what: str, slip: JamSlip, move m: JamModel, op: str) -> verify.BreakVerd
     verify.breaks(what, judge(what, move m), op: .Some(op.clone()))
 }
 
-test "jam: mistakes in how the rules are used are found" {
+test "jam: no step is ruled out that is possible" {
+    judge("careful", JamModel { owners: [JAM_A | JAM_B, JAM_A], queue: [1, 0], leave: JAM_A | JAM_B, breaks: JAM_B, careful: true }).assert_proved()
+    judge("careful end", JamModel { owners: [JAM_A, JAM_HOST], queue: [0], late: JAM_B, press: JAM_B, end: true, careful: true }).assert_proved()
+}
+
+test "jam: mistakes in who may have what are found" {
     verify.assert_all_break([
         slip("a skip without a name", .SkipWhatIsOn, pressing(), "event"),
         slip("a pause that flips", .FlipThePause, pressing(), "event"),
@@ -431,8 +468,15 @@ test "jam: mistakes in how the rules are used are found" {
         slip("kept after leaving", .KeepAfterLeaving, leaving(), "access"),
         slip("kept though not in the queue", .KeepUnasked, leaving(), "access"),
         slip("never waited long enough", .NeverWaited, sticking(), "[]<>"),
-        slip("not told after coming back", .TellNothingWhenBack, breaking(), "[]<>"),
-        slip("ready said only once", .ReadyOnlyOnce, breaking(), "[]<>"),
         slip("leaving is not noticed", .LeaveUnnoticed, leaving(), "[]<>"),
+    ])
+}
+
+fn one_breaks() -> JamModel { JamModel { owners: [JAM_HOST, JAM_A], queue: [0, 1], breaks: JAM_A } }
+
+test "jam: mistakes in coming back are found" {
+    verify.assert_all_break([
+        slip("not told after coming back", .TellNothingWhenBack, one_breaks(), "[]<>"),
+        slip("ready said only once", .ReadyOnlyOnce, one_breaks(), "[]<>"),
     ])
 }

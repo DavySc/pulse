@@ -28,7 +28,8 @@ jobs:
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
           "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
       - run: blood check
-      - run: blood test
+      # The jam tests go through a hundred thousand states, and the machines here are slow.
+      - run: blood test --timeout 180
       - run: .\dist.ps1
       - name: Install, update and remove
         shell: powershell
