@@ -23,6 +23,8 @@ pub linear struct App {
     typing: bool = false
     help: bool = false
     quit: bool = false
+    /// When there is a jam: it plays, and not the player.
+    jam: Option<JamRoom> = .None
     /// The track heard at the last look, to see it change.
     heard: Option<u64> = .None
     /// Where the volume is remembered; empty if nowhere.
@@ -61,8 +63,9 @@ pub fn App.new(move library: Library) -> App {
     a
 }
 
-pub fn App.close(move a: App) needs { std.sys.Fs, WaveOut } {
-    let App { player, waveform, .. } = move a
+pub fn App.close(move a: App) needs { std.sys.Fs, std.sys.Net, std.os.Libc, WaveOut } {
+    let App { player, waveform, jam, .. } = move a
+    if move jam is .Some(j) { let _ = j.close() }
     player.close()
     waveform.close()
 }
@@ -214,7 +217,9 @@ fn App.move_by(mut a: App, by: i64) {
     a.selected = to
 }
 
-fn App.play_selected(mut a: App) needs { std.sys.Fs, WaveOut } {
+fn App.play_selected(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+    // Together one does not play over another, but puts a song in line.
+    if a.jam is .Some(_) { return a.offer_selected(false) }
     let track = a.selected_track() ?? return
     if a.in_queue {
         a.player.play_queued(a.library, a.selected)
@@ -222,15 +227,16 @@ fn App.play_selected(mut a: App) needs { std.sys.Fs, WaveOut } {
     } else { a.player.play(a.library, track) }
 }
 
-fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, WaveOut } {
+fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+    if a.jam is .Some(_) { return a.jam_say("no jumping in a jam yet") }
     let .Some((track, sample)) = a.player.now() else { return }
     let now = (sample / a.library.tracks[track].rate.to_u64()).to_i64()
     a.player.seek(a.library, std.num.max(now + seconds, 0).to_u64())
 }
 
 /// Keeps the music going, and the selection on the song that plays if it was on the one before.
-pub fn App.tick(mut a: App) needs { std.sys.Fs, WaveOut } {
-    a.player.pump(a.library)
+pub fn App.tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+    if a.jam is .Some(_) { a.jam_tick() } else { a.player.pump(a.library) }
     let now: Option<u64> = if a.player.now() is .Some((track, _)) { .Some(track) } else { .None }
     if now != a.heard {
         if now is .Some(track) {
@@ -238,7 +244,7 @@ pub fn App.tick(mut a: App) needs { std.sys.Fs, WaveOut } {
                 if a.heard == a.selected_before { a.selected_before = .Some(track) }
             } else if a.heard is .None || a.heard == a.selected_track() { a.select_track(track) }
             a.cover.load(a.library, track)
-            a.waveform.start(a.library.path(track))
+            a.waveform.start(if a.library.tracks[track].borrowed { "" } else { a.library.path(track) })
             a.fade.start(Theme.of(a.cover.pixels))
         } else { a.fade.start(Theme {}) }
         a.heard = now
@@ -247,12 +253,18 @@ pub fn App.tick(mut a: App) needs { std.sys.Fs, WaveOut } {
     if a.in_queue && a.rows.len() != a.player.queue.len() {
         a.list_queue((a.selected + a.player.queue.len()).saturating_sub(a.rows.len()))
     }
-    a.fade.step()
-    a.waveform.step(WAVE_BUDGET_NS)
     a.save_session(false)
 }
 
-pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, WaveOut } {
+/// What moves with each picture.
+pub fn App.animate(mut a: App) needs { std.sys.Fs, WaveOut } {
+    a.fade.step()
+    // In a jam others wait for an answer, so less at once.
+    a.waveform.step(if a.jam is .Some(_) { WAVE_BUDGET_NS / 3 } else { WAVE_BUDGET_NS })
+    a.spectrum.update(a.player.device, a.player.state is .Playing, a.place.bars)
+}
+
+pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
     if ctrl {
         if code == 'c' { a.quit = true }
         return
@@ -273,7 +285,7 @@ pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, WaveOut } 
     else if code == terminal.KEY_TAB {
         a.typing = false
         a.show_queue(!a.in_queue)
-    } else if a.in_queue && !a.typing && code == terminal.KEY_DELETE { a.remove_queued() }
+    } else if a.in_queue && !a.typing && code == terminal.KEY_DELETE && a.jam is .None { a.remove_queued() }
     else if code == terminal.KEY_ENTER {
         a.typing = false
         a.play_selected()
@@ -305,7 +317,8 @@ fn App.remove_queued(mut a: App) {
     a.list_queue(a.selected)
 }
 
-fn App.command(mut a: App, code: u32) needs { std.sys.Fs, WaveOut } {
+fn App.command(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+    if a.jam_command(code) { return }
     match code {
         'q' => a.quit = true,
         '?' => a.help = true,
@@ -347,12 +360,13 @@ fn App.command(mut a: App, code: u32) needs { std.sys.Fs, WaveOut } {
     }
 }
 
-pub fn App.mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) needs { std.sys.Fs, WaveOut } {
+pub fn App.mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
     if kind == terminal.MOUSE_SCROLL_UP { return a.move_by(-3) }
     if kind == terminal.MOUSE_SCROLL_DOWN { return a.move_by(3) }
     if kind != terminal.MOUSE_PRESS || button != 0 { return }
     let p = a.place
     if row >= p.bar_y && row < p.bar_y + p.bar_h && col >= p.bar_x && col < p.bar_x + p.bar_w {
+        if a.jam is .Some(_) { return a.jam_say("no jumping in a jam yet") }
         if a.heard is .Some(track) {
             a.player.seek(a.library, a.library.tracks[track].seconds.to_u64() * (col - p.bar_x) / p.bar_w)
         }

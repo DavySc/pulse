@@ -1,0 +1,231 @@
+/// What goes over the lines of a jam, and reading it when it comes from someone else. Nothing here touches the
+/// network or a file. A line that breaks a rule is closed, and nothing it says after that is heard.
+namespace pulse
+
+/// The longest message, and the most bytes of a song in one piece.
+const TALK_MAX: u64 = 65_536
+const PIECE_MAX: u64 = 32_768
+const PIECE_HEAD: u64 = 28
+/// The largest song, in bytes.
+const SONG_MAX: u64 = 1_000_000_000
+/// The longest title or name, in bytes.
+const TEXT_MAX: u64 = 200
+
+/// The bytes that came in and those to go out. The network fills one and empties the other.
+pub struct Wire {
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    open: bool = true
+}
+
+pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
+
+pub fn Wire.break_off(mut w: Wire) {
+    w.open = false
+    w.rx.clear()
+}
+
+/// A message: its name, and a line for each thing it says.
+pub struct Note { name: str, lines: Vec<str> }
+
+pub fn Wire.say(mut w: Wire, text: str) {
+    if !w.open { return }
+    assert text.len() <= TALK_MAX
+    w.tx.push_u32_le(text.len().to_u32())
+    w.tx.push_str(text)
+}
+
+/// The next message, if it is whole. None that is longer than `limit` is waited for.
+pub fn Wire.hear(mut w: Wire, limit: u64) -> Option<Note> {
+    if !w.open || w.rx.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(w.rx, 0).to_u64()
+    if n == 0 || n > std.num.min(limit, TALK_MAX) {
+        w.break_off()
+        return .None
+    }
+    if w.rx.len() < 4 + n { return .None }
+    let text = std.text.from_utf8_slice(w.rx.view_range(4, 4 + n)) catch { _ => {
+        w.break_off()
+        return .None
+    } }
+    w.rx.consume(4 + n)
+    let lines = text.split("\n")
+    let name = lines.remove(0) ?? ""
+    .Some(Note { name, lines })
+}
+
+/// What a message says about `key`, or nothing.
+pub fn Note.get(n: Note, key: str) -> str {
+    for line in n.lines {
+        if line.len() > key.len() && line.starts_with(key) && line[key.len()..].starts_with(" ") { return line[key.len() + 1..].clone() }
+    }
+    ""
+}
+
+pub fn Note.number(n: Note, key: str) -> Option<u64> {
+    let s = n.get(key)
+    if s.len() > 19 { return .None }
+    let x = std.num.parse_u64(s) ?? return .None
+    .Some(x)
+}
+
+pub fn Note.name_of(n: Note, key: str) -> Option<u64> { read_name(n.get(key)) }
+
+/// The head of a piece of a song. Its bytes follow in `rx`.
+@derive(Copy, Eq, Show)
+pub struct Piece { song: u64, place: u64, total: u64, len: u64 }
+
+pub fn Wire.send_piece(mut w: Wire, song: u64, place: u64, total: u64, d: [u8]) {
+    w.tx.push_u64_le(song)
+    w.tx.push_u64_le(place)
+    w.tx.push_u64_le(total)
+    w.tx.push_u32_le(d.len().to_u32())
+    w.tx.push_bytes(d)
+}
+
+/// The next piece, if it is whole; `take_piece` then removes it.
+pub fn Wire.next_piece(mut w: Wire) -> Option<Piece> {
+    if !w.open || w.rx.len() < PIECE_HEAD { return .None }
+    let p = Piece {
+        song: std.bytes.load_u64_le(w.rx, 0)
+        place: std.bytes.load_u64_le(w.rx, 8)
+        total: std.bytes.load_u64_le(w.rx, 16)
+        len: std.bytes.load_u32_le(w.rx, 24).to_u64()
+    }
+    if p.len == 0 || p.len > PIECE_MAX || p.total > SONG_MAX || p.place > p.total || p.len > p.total - p.place {
+        w.break_off()
+        return .None
+    }
+    if w.rx.len() < PIECE_HEAD + p.len { .None } else { .Some(p) }
+}
+
+/// A song as it stands in the shared list.
+@derive(Eq, Show)
+pub struct Info {
+    name: u64
+    owners: u8 = 0
+    rate: u32
+    channels: u8
+    bits: u8
+    total: u64
+    sound: [u64; 2]
+    track_gain: f32 = 0.0
+    album_gain: f32 = 0.0
+    disc: u16 = 0
+    number: u16 = 0
+    year: u16 = 0
+    title: str
+    artist: str
+    album_artist: str
+    album: str
+    /// For the host: what each owner calls it.
+    aliases: Vec<(u8, u64)> = []
+}
+
+fn short(s: str) -> str { clean(s[0..s.floor_char_boundary(std.num.min(s.len(), TEXT_MAX))]) }
+
+/// A track of one's own, with what others may know: tags, and never the name of a file or a folder.
+fn info_of(l: Library, t: Track, name: u64, owner: u8) -> Info {
+    let album = if t.in_album { short(l.get(t.album)) } else { "Unknown album" }
+    Info {
+        name, owners: owner, rate: t.rate, channels: t.channels, bits: t.bits, total: t.total, sound: t.sound
+        track_gain: t.track_gain, album_gain: t.album_gain, disc: t.disc, number: t.number, year: t.year
+        title: if t.titled { short(l.get(t.title)) } else { "Untitled" }
+        artist: short(l.get(t.artist)), album_artist: short(l.get(t.album_artist)), album
+        aliases: [(owner, name)]
+    }
+}
+
+fn millionths(x: f32) -> u64 { (x.to_f64() * 1_000_000.0 + 0.5).to_u64() }
+
+/// One line, with tabs in between. The texts have none: `clean` takes out all control characters.
+pub fn Info.show(s: Info) -> str {
+    "${show_name(s.name)}\t${s.owners}\t${s.rate}\t${s.channels}\t${s.bits}\t${s.total}\t${show_name(s.sound[0])}\t${show_name(s.sound[1])}\t${millionths(s.track_gain)}\t${millionths(s.album_gain)}\t${s.disc}\t${s.number}\t${s.year}\t${s.title}\t${s.artist}\t${s.album_artist}\t${s.album}"
+}
+
+/// Reads a line from someone else; None if anything in it cannot be.
+pub fn read_info(line: str) -> Option<Info> {
+    let w = line.split("\t")
+    if w.len() != 17 { return .None }
+    let n: Vec<u64> = []
+    for i in [1u64, 2, 3, 4, 5, 8, 9, 10, 11, 12] {
+        if w[i].len() > 12 { return .None }
+        n.push(std.num.parse_u64(w[i]) ?? return .None)
+    }
+    let name = read_name(w[0]) ?? return .None
+    let sound = [read_name(w[6]) ?? return .None, read_name(w[7]) ?? return .None]
+    let (owners, rate, channels, bits, total) = (n[0], n[1], n[2], n[3], n[4])
+    // What the player can play, and no longer than a day.
+    if name == 0 || owners > 255 || rate == 0 || rate > 655_350 || channels == 0 || channels > 8 || bits < 4 || bits > 32 { return .None }
+    if total == 0 || total / rate > 86_400 || n[5] > 1_000_000_000 || n[6] > 1_000_000_000 || n[7] > 65_535 || n[8] > 65_535 || n[9] > 65_535 { return .None }
+    .Some(Info {
+        name, owners: owners.to_u8(), rate: rate.to_u32(), channels: channels.to_u8(), bits: bits.to_u8(), total, sound
+        track_gain: (n[5].to_f64() / 1_000_000.0).to_f32(), album_gain: (n[6].to_f64() / 1_000_000.0).to_f32()
+        disc: n[7].to_u16(), number: n[8].to_u16(), year: n[9].to_u16()
+        title: short(w[13]), artist: short(w[14]), album_artist: short(w[15]), album: short(w[16])
+    })
+}
+
+/// Whether it is the very same sound. All zeros says that the file does not tell.
+fn Info.is_same(a: Info, b: Info) -> bool {
+    (a.sound[0] != 0 || a.sound[1] != 0) && a.sound == b.sound && a.rate == b.rate && a.channels == b.channels && a.bits == b.bits && a.total == b.total
+}
+
+/// Whether these first bytes of a song belong to what the list says.
+fn Info.fits(s: Info, l: Layout) -> bool {
+    l.rate == s.rate && l.channels == s.channels && l.bits == s.bits && l.total == s.total
+        && std.bytes.load_u64_be(l.info, 18) == s.sound[0] && std.bytes.load_u64_be(l.info, 26) == s.sound[1]
+}
+
+/// A file of one's own that is being sent: what of it is sound, and what goes in front.
+pub struct Reading { song: u64, path: str, first: u64, end: u64, head: Vec<u8> }
+
+pub fn Reading.size(r: Reading) -> u64 { 42 + r.end - r.first }
+
+/// Looks up what to send of a file: STREAMINFO and the frames up to the last sample. Tags, pictures and what some
+/// program put behind the sound are left out. None if it is not the song of the list any more.
+fn open_reading(path: str, s: Info) -> Option<Reading> needs { std.sys.Fs } {
+    let opened = try { Option.Some(Stream.open(path)?) } catch { std.sys.IoError { .. } | NotFlac {} => .None }
+    let .Some(f) = move opened else { return .None }
+    let l = f.layout
+    let end: Option<u64> = if s.fits(l) { f.sound_end() ?? Option.None } else { .None }
+    f.close()
+    let .Some(stop) = end else { return .None }
+    let head = b"fLaC\x80\x00\x00\x22".to_vec()
+    head.push_bytes(l.info)
+    .Some(Reading { song: s.name, path: path.clone(), first: l.first, end: stop, head })
+}
+
+/// Where the last frame ends. It is known by its checksum, and by its being one that decodes.
+fn Stream.sound_end(mut s: Stream) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.window.clear()
+    s.at = s.size - std.num.min(s.window_max, s.size - s.layout.first)
+    s.pos = 0
+    s.refill([])?
+    let from: u64 = 0
+    while s.find_head(from, .None) is .Some((i, h)) {
+        from = i + 1
+        if h.sample + h.block != s.layout.total { continue }
+        let d = s.window.view_of()
+        let crc: u32 = 0
+        for k in i..d.len() {
+            crc ^= d[k].to_u32() << 8
+            for _ in 0..8 { crc = if (crc & 0x8000) != 0 { ((crc << 1) ^ 0x8005) & 0xffff } else { crc << 1 } }
+            if crc != 0 || k < i + h.len + 2 { continue }
+            let whole = try { let _ = s.decoder.decode_frame_into(d[i..k + 1], mut s.pcm)?; true } catch { _ => false }
+            if whole { return .Some(s.at + k + 1) }
+        }
+    }
+    .None
+}
+
+/// Reads up to `len` bytes of what is sent, from `place`.
+fn Reading.part(r: Reading, place: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if place < r.head.len() { return r.head.slice(place, std.num.min(place + len, r.head.len())) }
+    let at = r.first + place - r.head.len()
+    let fd = std.sys.Fs.open(r.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    fetch(fd, at, std.num.min(len, r.end - at), mut buf)?
+    buf.into_vec()
+}

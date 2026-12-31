@@ -1,0 +1,886 @@
+/// A jam: people who listen to the same thing at the same moment, from the songs of all of them together. The host
+/// decides (`jam_rules.blood`), guests ask and follow. What is here takes in messages and says what goes out; the
+/// network is in `jam_net.blood` and the sound in `jam_play.blood`. Times are nanoseconds.
+///
+/// Only music that pulse can see can be reached: others name a song by its random name in this jam, which is looked up
+/// in memory. No path comes in or goes out. Songs of others are only in memory, and gone when the jam is over.
+namespace pulse
+
+const JAM_PROTOCOL: u64 = 1
+/// How long ahead a start is announced. The ring of the sound card must have room for it.
+const LEAD: f64 = 600_000_000.0
+/// How much of a song may be on its way to someone. A skip cannot call back what is.
+const CREDIT: u64 = 131_072
+/// A song begins when this many seconds of it are there.
+const ENOUGH_SECONDS: u64 = 5
+const PATIENCE: f64 = 8_000_000_000.0
+const PATIENCE_MOST: f64 = 60_000_000_000.0
+/// The host and five others; and how many may knock at the same time.
+const JAM_GUESTS: u64 = 5
+const KNOCKING_MAX: u64 = 4
+const QUEUE_MAX: u64 = 200
+const SHARED_MAX: u64 = 100_000
+
+@derive(Copy, Eq, Show)
+pub enum Role { Fresh, Talk, Songs }
+
+/// A connection. `peer` is who it is, for the host: the number of the talk line that proved itself.
+pub struct Line { id: u32, wire: Wire, role: Role = .Fresh, peer: u32 = 0, since: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum Knock { New, Proving, Waiting, In }
+
+/// Someone else, as the host sees them. `id` is that of their talk line.
+pub struct Peer {
+    id: u32
+    who: u8 = 0
+    name: str = ""
+    step: Knock = .New
+    guest_nonce: str = ""
+    host_nonce: str = ""
+    ticket: str = ""
+    shared: u64 = 0
+    wants: Vec<Want> = []
+    /// Requests in the second that began at `counted`.
+    asks: u64 = 0
+    counted: f64 = 0.0
+}
+
+/// A song someone asked for: up to where they want it, and up to where it was sent.
+@derive(Copy)
+pub struct Want { song: u64, upto: u64, place: u64 }
+
+/// A song of someone else that is coming in, or here.
+pub struct Load {
+    song: u64
+    bytes: std.bytes.Bytes
+    size: u64 = 0
+    upto: u64 = 0
+    /// For the host: whom it asked, and what they call it.
+    from: u8 = 0
+    alias: u64 = 0
+    news: f64
+}
+
+/// What is to be heard: `sample` of the entry at `at`, in jam time, and from there on if it runs.
+@derive(Copy, Eq, Show)
+pub struct Cue { entry: u32 = 0, song: u64 = 0, sample: u64 = 0, at: f64 = 0.0, runs: bool = false }
+
+pub struct Party {
+    hosting: bool
+    me: str
+    who: u8 = JAM_HOST
+    secret: Vec<u8>
+    lines: Vec<Line> = []
+    peers: Vec<Peer> = []
+    rules: Jam = Jam {}
+    seat: Seat = Seat {}
+    cue: Cue = Cue {}
+    /// All songs there are, and where each is in there.
+    infos: Vec<Info> = []
+    at: Map<u64, u64>
+    people: Vec<(u8, str)> = []
+    /// The own songs, and what each is called here.
+    own: Library
+    names: Vec<u64>
+    mine: Map<u64, u64>
+    by_sound: Map<(u64, u64), u64>
+    loads: Vec<Load> = []
+    readings: Vec<Reading> = []
+    /// For a guest: what to add to the own clock for jam time, and the replies that say so.
+    offset: f64 = 0.0
+    replies: Vec<(f64, f64)> = []
+    pinged: f64 = 0.0
+    pings: u64 = 0
+    nonce: str = ""
+    /// Since when the host waits for the song that is next, and since when there is enough of it.
+    waiting: u32 = 0
+    waits_since: f64 = 0.0
+    enough_since: f64 = 0.0
+    /// What the screen has yet to take over.
+    list_changed: bool = false
+    shown_changed: bool = false
+    notice: str = ""
+    over: bool = false
+}
+
+/// `code` is None for the host.
+pub fn Party.new(move own: Library, me: str, move secret: Vec<u8>, hosting: bool) -> Party needs { std.sys.Random } {
+    let p = Party { hosting, me: short(me), secret, at: Map.new(), own: move own, names: [], mine: Map.new(), by_sound: Map.new() }
+    for i in 0..p.own.tracks.len() {
+        let name = random_name()
+        p.names.push(name)
+        p.mine.insert(name, i)
+        let sound = p.own.tracks[i].sound
+        if sound[0] != 0 || sound[1] != 0 { p.by_sound.insert((sound[0], sound[1]), i) }
+    }
+    if hosting {
+        p.people.push((JAM_HOST, p.me.clone()))
+        for i in 0..std.num.min(p.own.tracks.len(), SHARED_MAX) {
+            let t = p.own.tracks[i]
+            if t.total > 0 { p.add_info(info_of(p.own, t, p.names[i], JAM_HOST)) }
+        }
+        p.list_changed = true
+    } else { p.nonce = random_hex(16) }
+    p
+}
+
+/// What the host said or, for the host, what is so.
+pub fn Party.shown(p: Party) -> Shown { if p.hosting { p.rules.shown.clone() } else { p.seat.shown.clone() } }
+
+pub fn Party.info(p: Party, song: u64) -> Option<u64> { find_in(p.at, song) }
+
+fn find_in<K: std.Eq + std.Hash>(m: Map<K, u64>, k: K) -> Option<u64> { try { Option.Some(m.get(k)?) } catch { NotFound {} => .None } }
+
+fn Party.add_info(mut p: Party, move s: Info) {
+    p.at.insert(s.name, p.infos.len())
+    p.infos.push(move s)
+}
+
+/// The own file of this song, if there is one: under the same name, or with the very same sound.
+pub fn Party.own_track(p: Party, song: u64) -> Option<u64> {
+    if find_in(p.mine, song) is .Some(k) { return .Some(k) }
+    let i = p.info(song) ?? return .None
+    let s = p.infos[i]
+    if find_in(p.by_sound, (s.sound[0], s.sound[1])) is .Some(k) {
+        let t = p.own.tracks[k]
+        if t.total == s.total && t.rate == s.rate && t.channels == s.channels && t.bits == s.bits { return .Some(k) }
+    }
+    .None
+}
+
+pub fn Party.name_of(p: Party, who: u8) -> str {
+    for (w, name) in p.people { if (w & who) != 0 { return name.clone() } }
+    ""
+}
+
+/// Jam time for a moment on the own clock.
+pub fn Party.time(p: Party, now: f64) -> f64 { now + p.offset }
+
+/// The sample that is due now, of the entry in `cue`.
+pub fn Party.position(p: Party, now: f64) -> u64 {
+    let i = p.info(p.cue.song) ?? return 0
+    let s = p.infos[i]
+    let gone = if p.cue.runs { std.num.max(p.time(now) - p.cue.at, 0.0) } else { 0.0 }
+    std.num.min(p.cue.sample + (gone * s.rate.to_f64() / 1_000_000_000.0).to_u64(), s.total)
+}
+
+fn Party.load_at(p: Party, song: u64) -> Option<u64> { p.loads.find_index({ l => l.song == song }) }
+
+/// The bytes that must be there to begin.
+fn enough_bytes(size: u64, s: Info) -> u64 {
+    std.num.min(size, std.num.max<u64>(size * ENOUGH_SECONDS * s.rate.to_u64() / s.total, 262_144))
+}
+
+// ---- The host
+
+fn Party.peer_of(p: Party, id: u32) -> Option<u64> { p.peers.find_index({ x => x.id == id }) }
+fn Party.line_at(p: Party, peer: u32, role: Role) -> Option<u64> { p.lines.find_index({ l => l.peer == peer && l.role == role }) }
+
+fn Party.say_to(mut p: Party, id: u32, text: str) { if p.line_at(id, .Talk) is .Some(i) { p.lines[i].wire.say(text) } }
+
+fn Party.say_all(mut p: Party, text: str) {
+    for i in 0..p.peers.len() { if p.peers[i].step is .In { p.say_to(p.peers[i].id, text) } }
+}
+
+fn yes(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+fn Party.state_text(p: Party) -> str {
+    let s = p.rules.shown
+    let out = "state\nplaying ${yes(s.playing)}\nstarted ${yes(s.started)}\nsample ${p.cue.sample}\nat ${p.cue.at.to_u64()}"
+    for e in s.queue { out.push("\nentry ${e.id} ${show_name(e.song)}") }
+    out
+}
+
+fn Party.people_text(p: Party) -> str {
+    let out = "people"
+    for (who, name) in p.people { out.push("\nmember $who $name") }
+    out
+}
+
+/// Everything that changes what is played goes through here: the rules decide, and all are told.
+pub fn Party.decide(mut p: Party, e: Event, now: f64) -> Answer {
+    // The rules only need to know the songs that are in the queue.
+    if e is .Add { song, .. } && p.rules.song(song) is .None {
+        if p.info(song) is .Some(i) {
+            let own = (p.infos[i].owners & JAM_HOST) != 0
+            p.rules.songs.push(JamSong { name: song, owners: p.infos[i].owners, enough: own, whole: own })
+        }
+    }
+    let was = p.rules.shown.clone()
+    let answer = p.rules.on(e)
+    let s = p.rules.shown.clone()
+    p.rules.songs = [x for x in p.rules.songs if s.has(x.name)]
+    p.loads.retain { l => s.has(l.song) }
+    if s == was { return answer }
+    if !s.started { p.cue = Cue {} }
+    else if p.cue.entry != s.queue[0].id { p.cue = Cue { entry: s.queue[0].id, song: s.queue[0].song, sample: 0, at: now + LEAD, runs: s.playing } }
+    else if s.playing != was.playing { p.cue = Cue { sample: p.position(now), at: now + LEAD, runs: s.playing, ..p.cue } }
+    p.say_all(p.state_text())
+    p.shown_changed = true
+    p.clear_away()
+    answer
+}
+
+/// The song of someone who has left has been played, and now it goes too.
+fn Party.clear_away(mut p: Party) {
+    let shown = p.shown()
+    if p.infos.any({ s => s.owners == 0 && !shown.has(s.name) }) { p.drop_owner(0) }
+}
+
+/// Someone at the door may come in, or not.
+pub fn Party.answer_knock(mut p: Party, yes: bool, now: f64) needs { std.sys.Random } {
+    let i = p.peers.find_index({ x => x.step is .Waiting }) ?? return
+    let id = p.peers[i].id
+    let used = JAM_HOST
+    for x in p.peers { used |= x.who }
+    if !yes || p.people.len() > JAM_GUESTS {
+        p.say_to(id, if yes { "refused\nreason full" } else { "refused\nreason declined" })
+        p.hang_up(id)
+        return
+    }
+    let who: u8 = 2
+    while (used & who) != 0 { who <<= 1 }
+    p.peers[i].who = who
+    p.peers[i].step = .In
+    p.peers[i].ticket = random_hex(16)
+    p.people.push((who, p.peers[i].name.clone()))
+    p.say_to(id, "welcome\nmember $who\nticket ${p.peers[i].ticket}")
+    p.notice = "${p.peers[i].name} is in"
+    let _ = p.decide(.Joined { who }, now)
+    p.say_all(p.people_text())
+    p.say_to(id, p.state_text())
+    p.send_list(id, 0)
+}
+
+pub fn Party.knocking(p: Party) -> Option<str> {
+    for x in p.peers { if x.step is .Waiting { return .Some(x.name.clone()) } }
+    .None
+}
+
+/// Closes the lines of a peer after what was said last has gone out. `forget` clears up behind them.
+fn Party.hang_up(mut p: Party, id: u32) {
+    for l in mut p.lines { if l.peer == id { l.wire.open = false } }
+}
+
+/// The songs from `from` on, to one peer or to all who are in.
+fn Party.send_list(mut p: Party, id: u32, from: u64) {
+    let out = "library"
+    for i in from..p.infos.len() {
+        out.push("\n")
+        out.push(p.infos[i].show())
+        if out.len() > 48_000 || i + 1 == p.infos.len() {
+            if id == 0 { p.say_all(out) } else { p.say_to(id, out) }
+            out = "library"
+        }
+    }
+}
+
+/// Takes in songs that a guest shares. The very same sound becomes one song with more owners.
+fn Party.take_shared(mut p: Party, i: u64, n: Note) -> bool {
+    let who = p.peers[i].who
+    let from = p.infos.len()
+    let same: Map<(u64, u64), u64> = Map.new()
+    for k in 0..from { if p.infos[k].sound[0] != 0 { same.insert((p.infos[k].sound[0], p.infos[k].sound[1]), k) } }
+    let changed = "library"
+    for line in n.lines {
+        let s = read_info(line) ?? return false
+        p.peers[i].shared += 1
+        if p.peers[i].shared > SHARED_MAX || p.at.contains(s.name) { return false }
+        s.owners = who
+        s.aliases = [(who, s.name)]
+        if find_in(same, (s.sound[0], s.sound[1])) is .Some(k) {
+            if p.infos[k].is_same(s) {
+                if (p.infos[k].owners & who) == 0 {
+                    p.infos[k].owners |= who
+                    p.infos[k].aliases.push((who, s.name))
+                    for x in mut p.rules.songs { if x.name == p.infos[k].name { x.owners |= who } }
+                    changed.push("\n${p.infos[k].show()}")
+                    if changed.len() > 48_000 {
+                        p.say_all(changed)
+                        changed = "library"
+                    }
+                }
+                continue
+            }
+        }
+        p.add_info(move s)
+    }
+    if changed.len() > 7 { p.say_all(changed) }
+    p.send_list(0, from)
+    p.list_changed = true
+    true
+}
+
+/// Someone has gone, however that came about: their name, their songs and their say.
+fn Party.forget_peer(mut p: Party, i: u64, now: f64) {
+    let gone = p.peers.remove(i) ?? return
+    p.lines.retain { l => l.peer != gone.id }
+    if gone.who == 0 { return }
+    p.notice = "${gone.name} has left"
+    p.people.retain { x => x.0 != gone.who }
+    p.cut_source(gone.who, now)
+    let _ = p.decide(.Gone { who: gone.who }, now)
+    p.drop_owner(gone.who)
+    p.say_all(p.people_text())
+    // Even if the queue is as it was: everybody drops the same songs now.
+    p.say_all(p.state_text())
+}
+
+/// What is half here from someone will not get any further.
+fn Party.cut_source(mut p: Party, who: u8, now: f64) {
+    let half = [l.song for l in p.loads if l.from == who && (l.size == 0 || l.bytes.len() < l.size)]
+    for song in half {
+        p.loads.retain { x => x.song != song }
+        let _ = p.decide(.Cut { song }, now)
+    }
+}
+
+/// Takes an owner off every song; those without any are gone from the list. Only the song that is on may stay for as
+/// long as it plays.
+fn Party.drop_owner(mut p: Party, who: u8) {
+    let shown = p.shown()
+    let keep: Vec<Info> = []
+    for s in move std.mem.take(mut p.infos) {
+        s.owners &= ~who
+        s.aliases = [a for a in s.aliases if a.0 != who]
+        if s.owners != 0 || shown.has(s.name) { keep.push(move s) }
+    }
+    p.infos = move keep
+    p.at = Map.new()
+    for i in 0..p.infos.len() { p.at.insert(p.infos[i].name, i) }
+    p.list_changed = true
+}
+
+/// A message from someone at the door or in the jam. False closes the line.
+fn Party.host_hears(mut p: Party, i: u64, n: Note, now: f64) -> bool needs { std.sys.Random } {
+    let id = p.peers[i].id
+    let who = p.peers[i].who
+    match p.peers[i].step {
+        .New => {
+            if n.name != "hello" { return false }
+            if n.number("protocol") != .Some(JAM_PROTOCOL) {
+                p.say_to(id, "refused\nreason version")
+                return false
+            }
+            p.peers[i].name = short(n.get("name")).trim().clone()
+            p.peers[i].guest_nonce = n.get("nonce")
+            if p.peers[i].name.is_empty() || p.peers[i].name.len() > 40 || p.peers[i].guest_nonce.len() != 32 { return false }
+            p.peers[i].host_nonce = random_hex(16)
+            let proof = prove(p.secret, "host", p.peers[i].guest_nonce, p.peers[i].host_nonce)
+            p.say_to(id, "challenge\nnonce ${p.peers[i].host_nonce}\nproof $proof")
+            p.peers[i].step = .Proving
+            return p.peers[i].host_nonce.len() == 32
+        },
+        .Proving => {
+            if n.name != "prove" { return false }
+            if !same_secret(n.get("proof"), prove(p.secret, "guest", p.peers[i].guest_nonce, p.peers[i].host_nonce)) {
+                p.say_to(id, "refused\nreason code")
+                return false
+            }
+            p.say_to(id, "knocked")
+            p.peers[i].step = .Waiting
+            return true
+        },
+        .Waiting => return false,
+        .In => (),
+    }
+    if n.name == "ping" {
+        // When it came in and when the answer goes: here that is the same moment.
+        let sent = n.number("sent") ?? return false
+        p.say_to(id, "pong\nsent $sent\nhost ${now.to_u64()}")
+        return true
+    }
+    if n.name == "share" { return p.take_shared(i, n) }
+    if n.name == "want" { return take_want(mut p.peers[i].wants, n) }
+    if n.name == "gone" {
+        let alias = n.name_of("song") ?? return false
+        if p.loads.find_index({ l => l.from == who && l.alias == alias }) is .Some(k) { p.lose_owner(who, p.loads[k].song, now) }
+        return true
+    }
+    if n.name == "ready" {
+        let _ = p.decide(.Ready { who, id: (n.number("entry") ?? return false).to_u32() }, now)
+        return true
+    }
+    if n.name == "bye" { return false }
+    // From here on, what people ask for. A whole album is quite a few.
+    if now - p.peers[i].counted > 1_000_000_000.0 {
+        p.peers[i].counted = now
+        p.peers[i].asks = 0
+    }
+    p.peers[i].asks += 1
+    if p.peers[i].asks > 60 { return true }
+    let name = p.peers[i].name.clone()
+    if n.name == "skip" {
+        if p.decide(.Skip { who, id: (n.number("entry") ?? return false).to_u32() }, now) is .Done { p.notice = "$name skipped" }
+    } else if n.name == "play" {
+        let want = (n.number("on") ?? return false) == 1
+        if p.rules.shown.playing != want { p.notice = "$name ${if want { "goes on" } else { "paused" }}" }
+        let _ = p.decide(.Want { who, playing: want }, now)
+    } else if n.name == "add" { p.add(who, n.name_of("song") ?? return false, now) }
+    true
+}
+
+/// Puts a song in the queue, if there is one of that name.
+fn Party.add(mut p: Party, who: u8, song: u64, now: f64) {
+    if p.rules.shown.queue.len() >= QUEUE_MAX { return }
+    if p.decide(.Add { who, song }, now) is .Done {
+        if p.info(song) is .Some(i) { p.notice = "${p.name_of(who)} added ${p.infos[i].title}" }
+    }
+}
+
+/// An owner cannot give a song after all.
+fn Party.lose_owner(mut p: Party, who: u8, song: u64, now: f64) {
+    p.loads.retain { l => l.song != song }
+    if p.info(song) is .Some(i) {
+        p.notice = "could not get ${p.infos[i].title} from ${p.name_of(who)}"
+        p.infos[i].owners &= ~who
+        p.infos[i].aliases = [a for a in p.infos[i].aliases if a.0 != who]
+    }
+    let _ = p.decide(.Cut { song }, now)
+    let _ = p.decide(.Missing { who, song }, now)
+}
+
+fn take_want(mut wants: Vec<Want>, n: Note) -> bool {
+    let song = n.name_of("song") ?? return false
+    let upto = n.number("upto") ?? return false
+    if upto > SONG_MAX + CREDIT { return false }
+    for w in mut wants {
+        if w.song == song {
+            w.upto = std.num.max(w.upto, upto)
+            return true
+        }
+    }
+    // Two at a time are asked for; the oldest is not needed any more.
+    if wants.len() >= 4 { let _ = wants.remove(0) ?? return false }
+    wants.push(Want { song, upto, place: 0 })
+    true
+}
+
+// ---- The guest
+
+fn Party.ask_host(mut p: Party, text: str) { if p.lines.len() > 0 { p.lines[0].wire.say(text) } }
+
+/// The jam is over for me, for whatever reason. All that was borrowed goes.
+pub fn Party.end(mut p: Party, why: str) {
+    p.over = true
+    p.notice = why.clone()
+    p.seat.leave()
+    p.loads = []
+    p.infos = []
+    p.at = Map.new()
+    p.cue = Cue {}
+    for l in mut p.lines { l.wire.open = false }
+}
+
+/// A message from the host. False ends it.
+fn Party.guest_hears(mut p: Party, n: Note, now: f64) -> bool {
+    if n.name == "challenge" {
+        let nonce = n.get("nonce")
+        if nonce.len() != 32 || !same_secret(n.get("proof"), prove(p.secret, "host", p.nonce, nonce)) {
+            p.end("that is not the host of this code")
+            return false
+        }
+        p.ask_host("prove\nproof ${prove(p.secret, "guest", p.nonce, nonce)}")
+    } else if n.name == "knocked" { p.notice = "waiting to be let in" }
+    else if n.name == "refused" {
+        let why = n.get("reason")
+        p.end(if why == "version" { "the host has another version of pulse" } else if why == "code" { "that code is not right" }
+            else if why == "full" { "the jam is full" } else { "you were not let in" })
+        return false
+    } else if n.name == "welcome" {
+        let who = n.number("member") ?? return false
+        if !(p.seat.place is .Out) || who < 2 || who > 128 || n.get("ticket").len() != 32 || p.lines.len() < 2 { return false }
+        p.who = who.to_u8()
+        p.seat.join()
+        p.lines[1].wire.say("ticket\nticket ${n.get("ticket")}")
+        p.notice = "you are in"
+        p.share()
+    } else if p.seat.place is .Out { return false }
+    else if n.name == "people" {
+        let people: Vec<(u8, str)> = []
+        let here: u8 = 0
+        for line in n.lines {
+            let w = line.split(" ")
+            if w.len() < 3 || people.len() > JAM_GUESTS { return false }
+            let who = std.num.parse_u64(w[1]) ?? return false
+            if who > 128 { return false }
+            here |= who.to_u8()
+            people.push((who.to_u8(), short(line[w[0].len() + w[1].len() + 2..])))
+        }
+        for (who, name) in p.people { if (who & here) == 0 { p.notice = "$name has left" } }
+        for (who, name) in people { if !p.people.is_empty() && who != p.who && p.name_of(who).is_empty() { p.notice = "$name is in" } }
+        p.people = move people
+        p.drop_owner(~here)
+    } else if n.name == "library" {
+        for line in n.lines {
+            let s = read_info(line) ?? return false
+            if p.info(s.name) is .Some(i) { p.infos[i].owners = s.owners } else {
+                if p.infos.len() >= SHARED_MAX * 6 { return false }
+                p.add_info(move s)
+            }
+        }
+        p.list_changed = true
+    } else if n.name == "state" { return p.take_state(n) }
+    else if n.name == "pong" {
+        let sent = (n.number("sent") ?? return false).to_f64()
+        let host = (n.number("host") ?? return false).to_f64()
+        if p.replies.len() >= 16 { let _ = p.replies.remove(0) ?? (0.0, 0.0) }
+        p.replies.push((now - sent, host - (sent + now) / 2.0))
+        // The quickest answer was held up least.
+        let best = p.replies[0]
+        for r in p.replies { if r.0 < best.0 { best = r } }
+        p.offset = best.1
+    } else if n.name == "want" {
+        if p.peers.is_empty() { p.peers.push(Peer { id: 0, who: JAM_HOST, step: .In }) }
+        return take_want(mut p.peers[0].wants, n)
+    } else if n.name == "gone" {
+        // The host will say what happens next.
+        let song = n.name_of("song") ?? return false
+        p.loads.retain { l => l.song != song }
+    } else if n.name == "bye" {
+        p.end("the host has ended the jam")
+        return false
+    }
+    true
+}
+
+fn Party.take_state(mut p: Party, n: Note) -> bool {
+    let shown = Shown { playing: (n.number("playing") ?? return false) == 1, started: (n.number("started") ?? return false) == 1 }
+    for line in n.lines {
+        if !line.starts_with("entry ") { continue }
+        let w = line.split(" ")
+        if w.len() != 3 || shown.queue.len() >= QUEUE_MAX + 1 { return false }
+        let id = std.num.parse_u64(w[1]) ?? return false
+        if id == 0 || id > 0xffff_ffff { return false }
+        shown.queue.push(Entry { id: id.to_u32(), song: read_name(w[2]) ?? return false })
+    }
+    if shown.started && shown.queue.is_empty() { return false }
+    let sample = n.number("sample") ?? return false
+    let at = n.number("at") ?? return false
+    p.cue = if shown.started { Cue { entry: shown.queue[0].id, song: shown.queue[0].song, sample, at: at.to_f64(), runs: shown.playing } } else { Cue {} }
+    p.seat.hear(move shown)
+    let shown = p.seat.shown.clone()
+    p.loads.retain { l => shown.has(l.song) }
+    p.shown_changed = true
+    p.clear_away()
+    true
+}
+
+/// Tells the host what songs there are here: tags only.
+fn Party.share(mut p: Party) {
+    let out = "share"
+    let n = std.num.min(p.own.tracks.len(), SHARED_MAX)
+    for i in 0..n {
+        let t = p.own.tracks[i]
+        if t.total > 0 {
+            out.push("\n")
+            out.push(info_of(p.own, t, p.names[i], p.who).show())
+        }
+        if out.len() > 48_000 || (i + 1 == n && out.len() > 5) {
+            p.ask_host(out)
+            out = "share"
+        }
+    }
+}
+
+// ---- What both do
+
+/// What I press. The host hears itself like any other.
+pub fn Party.press(mut p: Party, e: Event, now: f64) {
+    if p.hosting {
+        if e is .Add { song, .. } { return p.add(JAM_HOST, song, now) }
+        let _ = p.decide(e, now)
+        return
+    }
+    if !(p.seat.place is .In) { return }
+    match e {
+        .Skip { id, .. } => p.ask_host("skip\nentry $id"),
+        .Want { playing, .. } => p.ask_host("play\non ${yes(playing)}"),
+        .Add { song, .. } => p.ask_host("add\nsong ${show_name(song)}"),
+        _ => (),
+    }
+}
+
+/// A piece of a song. False closes the line it came on.
+fn Party.take_piece(mut p: Party, from: u8, x: Piece, d: [u8], now: f64) -> bool {
+    // What was not asked for, or is not needed any more, is thrown away.
+    let k = p.loads.find_index({ l => if p.hosting { l.from == from && l.alias == x.song } else { l.song == x.song } }) ?? return true
+    let song = p.loads[k].song
+    let i = p.info(song) ?? return true
+    if x.place == 0 && !p.hosting && !p.loads[k].bytes.is_empty() {
+        // The host has to begin again, with another owner's file.
+        p.loads[k].bytes.clear()
+        p.loads[k].size = 0
+    }
+    if p.loads[k].size == 0 { p.loads[k].size = x.total }
+    let had = p.loads[k].bytes.len()
+    if x.total != p.loads[k].size || x.place != had || had + x.len > p.loads[k].upto { return false }
+    p.loads[k].bytes.push_bytes(d)
+    p.loads[k].news = now
+    let here = had + x.len
+    if had < 42 && here >= 42 {
+        let good = try { p.infos[i].fits(memory_layout(p.loads[k].bytes)?) } catch { _ => false }
+        if !good { return false }
+    }
+    if here < 42 { return true }
+    let enough = enough_bytes(x.total, p.infos[i])
+    if p.hosting {
+        if had < enough && here >= enough { let _ = p.decide(.Enough { song }, now) }
+        if here == x.total { let _ = p.decide(.Arrived { song }, now) }
+    } else if had < enough && here >= enough && !p.seat.receive(song) { p.loads.retain { l => l.song != song } }
+    true
+}
+
+/// Asks for what is needed: the song that is on, and when that is here the next.
+fn Party.fetch_songs(mut p: Party, now: f64) {
+    let q = p.shown().queue
+    for n in 0..std.num.min<u64>(q.len(), 2) {
+        let song = q[n].song
+        if p.own_track(song) is .Some(_) { continue }
+        let i = p.info(song) ?? continue
+        let k = p.load_at(song) ?? {
+            let l = Load { song, bytes: std.bytes.Bytes.new(), alias: song, news: now }
+            if p.hosting {
+                if p.infos[i].aliases.is_empty() { continue }
+                l.from = p.infos[i].aliases[0].0
+                l.alias = p.infos[i].aliases[0].1
+            }
+            p.loads.push(move l)
+            p.loads.len() - 1
+        }
+        let here = p.loads[k].bytes.len()
+        let (from, alias) = (p.loads[k].from, p.loads[k].alias)
+        if p.loads[k].size > 0 && here == p.loads[k].size { continue }
+        if p.loads[k].upto < here + CREDIT / 2 {
+            let upto = here + CREDIT
+            p.loads[k].upto = upto
+            let text = "want\nsong ${show_name(alias)}\nupto $upto"
+            if p.hosting {
+                if p.peers.find_index({ x => x.who == from }) is .Some(j) { p.say_to(p.peers[j].id, text) }
+            } else { p.ask_host(text) }
+        }
+        // One after the other: the first is needed first.
+        return
+    }
+}
+
+/// The song that the host asks for by the name I gave it, if it is on or next.
+fn Party.asked_of_me(p: Party, name: u64) -> Option<u64> {
+    let q = p.seat.shown.queue
+    for i in 0..std.num.min<u64>(q.len(), 2) {
+        if p.own_track(q[i].song) is .Some(t) { if p.names[t] == name { return .Some(q[i].song) } }
+    }
+    .None
+}
+
+/// Hands over what was asked for, as far as it may be and is there. `i` is the peer, `line` their line for songs.
+fn Party.serve(mut p: Party, i: u64, line: u64) needs { std.sys.Fs } {
+    let j: u64 = 0
+    while j < p.peers[i].wants.len() && p.lines[line].wire.tx.len() < 2 * PIECE_MAX {
+        let w = p.peers[i].wants[j]
+        let size: u64 = 0
+        let part: Vec<u8> = []
+        let refused = true
+        let len = std.num.min(w.upto.saturating_sub(w.place), PIECE_MAX)
+        // Looked up again for each piece, so that a skip stops it, and leaving too.
+        let song: Option<u64> = if p.hosting { if p.rules.may_send(p.peers[i].who, w.song) { .Some(w.song) } else { .None } }
+            else { p.asked_of_me(w.song) }
+        if song is .Some(s) {
+            if p.own_track(s) is .Some(t) {
+                if p.reading(s, t) is .Some(r) {
+                    size = p.readings[r].size()
+                    let read = try { Option.Some(p.readings[r].part(w.place, std.num.min(len, size.saturating_sub(w.place)))?) } catch { std.sys.IoError { .. } => .None }
+                    if read is .Some(d) && (d.len() > 0 || w.place >= size || len == 0) {
+                        part = d.clone()
+                        refused = false
+                    }
+                }
+            } else if p.hosting && p.load_at(s) is .Some(k) {
+                size = p.loads[k].size
+                let end = std.num.min(w.place + len, p.loads[k].bytes.len())
+                if w.place < end { part = p.loads[k].bytes.view_range(w.place, end).to_vec() }
+                refused = false
+            }
+        }
+        if refused {
+            let _ = p.peers[i].wants.remove(j) ?? w
+            let text = "gone\nsong ${show_name(w.song)}"
+            if p.hosting { p.say_to(p.peers[i].id, text) } else { p.ask_host(text) }
+            continue
+        }
+        if part.is_empty() {
+            j += 1
+            continue
+        }
+        p.lines[line].wire.send_piece(w.song, w.place, size, part)
+        p.peers[i].wants[j].place += part.len()
+    }
+}
+
+/// The own file of a song, looked at once and remembered while it is of use.
+fn Party.reading(mut p: Party, song: u64, track: u64) -> Option<u64> needs { std.sys.Fs } {
+    if p.readings.find_index({ r => r.song == song }) is .Some(i) { return .Some(i) }
+    let k = p.info(song) ?? return .None
+    let r = open_reading(p.own.path(track), p.infos[k]) ?? return .None
+    if p.readings.len() >= 4 { let _ = p.readings.remove(0) ?? return .None }
+    p.readings.push(move r)
+    .Some(p.readings.len() - 1)
+}
+
+/// Everything there is to do now. Call it often.
+pub fn Party.step(mut p: Party, now: f64) needs { std.sys.Fs, std.sys.Random } {
+    if p.over { return }
+    if p.hosting { p.host_step(now) } else { p.guest_step(now) }
+    if p.over { return }
+    p.fetch_songs(now)
+    for i in 0..p.peers.len() {
+        let line = if p.hosting { p.line_at(p.peers[i].id, .Songs) } else { Option.Some(1u64) }
+        if line is .Some(l) { p.serve(i, l) }
+    }
+}
+
+fn Party.host_step(mut p: Party, now: f64) needs { std.sys.Random } {
+    let i: u64 = 0
+    while i < p.lines.len() {
+        let id = p.lines[i].id
+        // A stranger has ten seconds to say who they are.
+        if p.lines[i].role is .Fresh {
+            if p.lines[i].wire.hear(256) is .Some(n) { p.meet(i, n, now) }
+            else if now - p.lines[i].since > 10_000_000_000.0 { p.lines[i].wire.break_off() }
+        } else if p.lines[i].role is .Talk {
+            // Only small messages before the host has said yes.
+            for _ in 0..8 {
+                let k = p.peer_of(id) ?? break
+                let limit = if p.peers[k].step is .In { TALK_MAX } else { 256u64 }
+                let n = p.lines[i].wire.hear(limit) ?? break
+                if !p.host_hears(k, n, now) { p.hang_up(id) }
+            }
+        } else if p.peer_of(p.lines[i].peer) is .Some(k) {
+            for _ in 0..4 {
+                let x = p.lines[i].wire.next_piece() ?? break
+                let d = p.lines[i].wire.rx.view_range(PIECE_HEAD, PIECE_HEAD + x.len).to_vec()
+                p.lines[i].wire.rx.consume(PIECE_HEAD + x.len)
+                if !p.take_piece(p.peers[k].who, x, d, now) { p.hang_up(p.lines[i].peer) }
+            }
+        }
+        i += 1
+    }
+    // Whoever has a closed line is gone, when the last words are out.
+    for k in 0..p.peers.len() {
+        let id = p.peers[k].id
+        if p.lines.any({ l => l.peer == id && !l.wire.open && l.wire.tx.is_empty() }) {
+            p.forget_peer(k, now)
+            break
+        }
+    }
+    p.lines.retain { l => l.wire.open || !l.wire.tx.is_empty() || l.peer != 0 }
+    let s = p.rules.shown.clone()
+    if s.started && s.playing {
+        if p.info(p.cue.song) is .Some(k) && p.position(now) >= p.infos[k].total { let _ = p.decide(.Ended, now) }
+    }
+    p.lose_patience(now)
+}
+
+/// A new connection says what it is for.
+fn Party.meet(mut p: Party, i: u64, n: Note, now: f64) needs { std.sys.Random } {
+    let id = p.lines[i].id
+    if n.name == "ticket" {
+        let t = n.get("ticket")
+        let k = p.peers.find_index({ x => x.step is .In && x.ticket.len() == 32 && same_secret(x.ticket, t) })
+        if k is .Some(j) && p.line_at(p.peers[j].id, .Songs) is .None {
+            p.lines[i].role = .Songs
+            p.lines[i].peer = p.peers[j].id
+        } else { p.lines[i].wire.break_off() }
+        return
+    }
+    let knocking: u64 = 0
+    for x in p.peers { if !(x.step is .In) { knocking += 1 } }
+    if knocking >= KNOCKING_MAX { return p.lines[i].wire.break_off() }
+    p.lines[i].role = .Talk
+    p.lines[i].peer = id
+    p.peers.push(Peer { id })
+    if !p.host_hears(p.peers.len() - 1, n, now) { p.hang_up(id) }
+}
+
+/// Waiting has an end: sooner when nothing comes any more, later while a song is still coming in.
+fn Party.lose_patience(mut p: Party, now: f64) {
+    let s = p.rules.shown.clone()
+    if s.started || s.queue.is_empty() { return }
+    let e = s.queue[0]
+    if p.waiting != e.id {
+        p.waiting = e.id
+        p.waits_since = now
+        p.enough_since = 0.0
+    }
+    if p.rules.is_enough(e.song) {
+        if p.enough_since == 0.0 { p.enough_since = now }
+        if now - p.enough_since > PATIENCE { let _ = p.decide(.Waited, now) }
+        return
+    }
+    let news = if p.load_at(e.song) is .Some(k) { p.loads[k].news } else { p.waits_since }
+    if now - std.num.max(news, p.waits_since) > PATIENCE || now - p.waits_since > PATIENCE_MOST {
+        if p.info(e.song) is .Some(i) { p.notice = "could not get ${p.infos[i].title}, so it is passed over" }
+        let _ = p.decide(.Waited, now)
+    }
+}
+
+fn Party.guest_step(mut p: Party, now: f64) {
+    if p.lines.len() < 2 { return }
+    if p.pinged == 0.0 { p.ask_host("hello\nprotocol $JAM_PROTOCOL\nnonce ${p.nonce}\nname ${p.me}") }
+    for _ in 0..16 {
+        let n = p.lines[0].wire.hear(TALK_MAX) ?? break
+        if !p.guest_hears(n, now) {
+            if !p.over { p.end("the host said something that makes no sense") }
+            return
+        }
+    }
+    for _ in 0..4 {
+        let x = p.lines[1].wire.next_piece() ?? break
+        let d = p.lines[1].wire.rx.view_range(PIECE_HEAD, PIECE_HEAD + x.len).to_vec()
+        p.lines[1].wire.rx.consume(PIECE_HEAD + x.len)
+        if !p.take_piece(JAM_HOST, x, d, now) { return p.end("a song came in wrong") }
+    }
+    if !p.lines[0].wire.open || !p.lines[1].wire.open { return p.end("the connection to the host is gone") }
+    if p.pinged == 0.0 { p.pinged = now }
+    if p.seat.place is .Out { return }
+    // Closely at first, and then once a second.
+    if now - p.pinged > (if p.pings < 20 { 50_000_000.0f64 } else { 1_000_000_000.0f64 }) {
+        p.pinged = now
+        p.pings += 1
+        p.ask_host("ping\nsent ${now.to_u64()}")
+    }
+    // Ready only with a clock to go by.
+    if p.replies.len() >= 8 && !p.seat.shown.queue.is_empty() {
+        let song = p.seat.shown.queue[0].song
+        let own: Vec<u64> = if p.own_track(song) is .Some(_) { [song] } else { [] }
+        if p.seat.report(own) is .Some(id) { p.ask_host("ready\nentry $id") }
+    }
+}
+
+/// Says goodbye. The network sends it before it closes.
+pub fn Party.leave(mut p: Party) {
+    if p.hosting { p.say_all("bye\nreason ended") } else if !(p.seat.place is .Out) { p.ask_host("bye\nreason left") }
+    p.end("")
+}
+
+/// The list for the screen: the own songs and those of the others, sorted together.
+pub fn Party.library(p: Party) -> Library {
+    let l = Library.new()
+    let taken: Set<u64> = Set.new()
+    for i in 0..p.infos.len() {
+        let s = p.infos[i]
+        if p.own_track(s.name) is .Some(k) {
+            if (s.owners & p.who) != 0 || p.hosting {
+                l.copy_track(p.own, p.own.tracks[k], s.name, s.owners)
+                let _ = taken.insert(k)
+                continue
+            }
+        }
+        l.borrow_track(s)
+    }
+    // What the host has not told about yet.
+    for k in 0..p.own.tracks.len() { if !taken.contains(k) { l.copy_track(p.own, p.own.tracks[k], p.names[k], p.who) } }
+    l.sort()
+    l
+}

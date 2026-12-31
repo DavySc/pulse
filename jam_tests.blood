@@ -1,0 +1,434 @@
+/// Whole jams in memory: the messages and songs go from one to the other without a network, and the clock is a number.
+namespace pulse
+
+const SECOND: f64 = 1_000_000_000.0
+
+/// A song that takes some room, with tags as given.
+fn write_song(path: str, seed: u64, seconds: u64, tags: Vec<str>, tail: str) needs { std.sys.Fs } fails { std.sys.IoError, flac.Error } {
+    let pcm: Vec<u8> = []
+    let x = seed * 2 + 1
+    for _ in 0..seconds * 8000 {
+        x = (x * 48_271) % 2_147_483_647
+        pcm.push_u16_le((x % 30_000).to_u16())
+    }
+    let song = flac.encode(flac.Format { sample_rate: 8000, channels: 1, bits_per_sample: 16 }, pcm)?
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(song.view_of()[0..4])
+    file.push_byte(0)
+    file.push_bytes(song.view_of()[5..42])
+    let block = std.bytes.Bytes.new()
+    block.push_u32_le(0)
+    block.push_u32_le(tags.len().to_u32())
+    for t in tags {
+        block.push_u32_le(t.len().to_u32())
+        block.push_str(t)
+    }
+    file.push_byte(0x84)
+    file.push_u24_be(block.len().to_u32())
+    file.push_bytes(block)
+    file.push_bytes(song.view_of()[42..])
+    file.push_str(tail)
+    std.sys.Fs.write(path, file.into_vec())?
+}
+
+fn folder(path: str) -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l = Library.new()
+    l.scan(path)?
+    l.sort()
+    l
+}
+
+/// A host and its guests, and all that ever went over the lines.
+struct Room { host: Party, guests: Vec<Party>, now: f64 = 0.0, said: std.bytes.Bytes }
+
+fn secret() -> Vec<u8> { b"0123456789".to_vec() }
+
+fn room(move l: Library) -> Room needs { std.sys.Random } {
+    Room { host: Party.new(move l, "Anna", secret(), true), guests: [], now: 5.0 * SECOND, said: std.bytes.Bytes.new() }
+}
+
+/// Lets a guest knock. Their clock is far off.
+fn Room.enter(mut r: Room, move l: Library, name: str) needs { std.sys.Random } {
+    let g = Party.new(move l, name, secret(), false)
+    for k in 0u32..2 {
+        g.lines.push(Line { id: k, wire: Wire.new(), role: if k == 0 { .Talk } else { .Songs }, since: 0.0 })
+        r.host.lines.push(Line { id: r.guests.len().to_u32() * 2 + 10 + k, wire: Wire.new(), since: r.now })
+    }
+    r.guests.push(move g)
+}
+
+fn carry(mut from: Wire, mut to: Wire, mut said: std.bytes.Bytes) {
+    said.push_bytes(from.tx)
+    if to.open { to.rx.push_bytes(from.tx) }
+    from.tx.clear()
+}
+
+/// Goes on for some time, 5 ms at once.
+fn Room.run(mut r: Room, seconds: f64) needs { std.sys.Fs, std.sys.Random } {
+    let until = r.now + seconds * SECOND
+    while r.now < until {
+        r.now += 5_000_000.0
+        r.host.step(r.now)
+        if r.host.knocking() is .Some(_) { r.host.answer_knock(true, r.now) }
+        for i in 0..r.guests.len() {
+            r.guests[i].step(r.now * 1.0 + 77.0 * SECOND)
+            for k in 0u64..2 {
+                let id = i.to_u32() * 2 + 10 + k.to_u32()
+                let j = r.host.lines.find_index({ l => l.id == id }) ?? {
+                    r.guests[i].lines[k].wire.open = false
+                    continue
+                }
+                carry(mut r.guests[i].lines[k].wire, mut r.host.lines[j].wire, mut r.said)
+                carry(mut r.host.lines[j].wire, mut r.guests[i].lines[k].wire, mut r.said)
+                if !r.guests[i].lines[k].wire.open { r.host.lines[j].wire.open = false }
+            }
+        }
+    }
+}
+
+fn Party.titled(p: Party, title: str) -> u64 {
+    for s in p.infos { if s.title == title { return s.name } }
+    0
+}
+
+/// Anna, Bram and Chris, each with songs of their own, and one that Anna and Chris both have.
+fn three() -> Room needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, flac.Error } {
+    for d in ["anna", "bram", "chris"] { std.sys.Fs.make_dir_all("home/$d/private")? }
+    write_song("home/anna/private/a.flac", 1, 20, ["TITLE=Dawn", "ARTIST=A", "COMMENT=bought by anna@example.com"], "")?
+    write_song("home/anna/private/both.flac", 9, 20, ["TITLE=Common", "ARTIST=A"], "")?
+    write_song("home/bram/private/b.flac", 2, 60, ["TITLE=Noon", "ARTIST=B", "REPLAYGAIN_TRACK_GAIN=-6.0206 dB"], "secret text behind the sound")?
+    write_song("home/bram/private/tagless-file.flac", 3, 20, [], "")?
+    write_song("home/chris/private/c.flac", 4, 30, ["TITLE=Dusk", "ARTIST=C"], "")?
+    write_song("home/chris/private/other name.flac", 9, 20, ["TITLE=Common (rip)", "ARTIST=A"], "")?
+    let r = room(folder("home/anna")?)
+    r.enter(folder("home/bram")?, "Bram")
+    r.enter(folder("home/chris")?, "Chris")
+    r.run(3.0)
+    r
+}
+
+test "jam: all see one library, and a song of one is heard by all at the same time" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        assert r.host.infos.len() == 5
+        for g in r.guests {
+            assert g.seat.place is .In
+            assert g.people.len() == 3
+            assert g.library().tracks.len() == 5
+            assert g.offset < -76.99 * SECOND && g.offset > -77.01 * SECOND
+        }
+        let common = r.host.infos[r.host.info(r.host.titled("Common")) ?? 9]
+        assert common.owners == 5
+        // Chris puts on a song that only Bram has.
+        let noon = r.guests[1].titled("Noon")
+        r.guests[1].press(.Add { who: 0, song: noon }, r.now)
+        r.run(2.0)
+        assert r.host.rules.shown.started
+        assert r.host.cue.song == noon
+        assert r.guests[0].cue == r.host.cue && r.guests[1].cue == r.host.cue
+        let at = r.host.position(r.now)
+        assert at > 0
+        for g in r.guests {
+            let there = g.position(r.now + 77.0 * SECOND)
+            assert std.num.max(at, there) - std.num.min(at, there) < 100
+        }
+        // Bram plays his own file, and it is the others who hold a copy.
+        assert r.guests[0].loads.is_empty()
+        r.run(3.0)
+        assert r.host.loads.len() == 1 && r.guests[1].loads.len() == 1
+        assert r.host.loads[0].bytes.len() == r.host.loads[0].size
+        // What came in is the sound that was in the file, to the last sample.
+        let s = Stream.of_memory(r.guests[1].loads[0].bytes, r.guests[1].loads[0].size)?
+        defer s.close()
+        let got: Vec<u8> = Vec.filled(60 * 8000 * 4 + 400, 0u8)
+        assert s.read(mut got, 0, r.guests[1].loads[0].bytes)? == 60 * 8000 * 4
+        assert s.lost == 0
+        let f = Stream.open("home/bram/private/b.flac")?
+        defer f.close()
+        let want: Vec<u8> = Vec.filled(60 * 8000 * 4 + 400, 0u8)
+        let _ = f.read(mut want, 0, [])?
+        assert std.bytes.eq(got.view_of()[0..50 * 8000 * 4], want.view_of()[0..50 * 8000 * 4])
+    }
+}
+
+test "jam: skip, pause and the next song" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        for title in ["Dawn", "Dusk", "Common"] { r.guests[0].press(.Add { who: 0, song: r.guests[0].titled(title) }, r.now) }
+        r.run(2.0)
+        assert r.host.cue.song == r.host.titled("Dawn")
+        // The next one is on its way before its turn.
+        assert r.host.loads.len() == 1 && r.host.loads[0].size > 0
+        // Two skip the same song: only that one is skipped.
+        let id = r.host.cue.entry
+        r.guests[0].press(.Skip { who: 0, id }, r.now)
+        r.guests[1].press(.Skip { who: 0, id }, r.now)
+        r.run(1.5)
+        assert r.host.cue.song == r.host.titled("Dusk")
+        r.guests[1].press(.Want { who: 0, playing: false }, r.now)
+        r.run(0.1)
+        let at = r.host.position(r.now)
+        r.run(2.0)
+        assert !r.host.cue.runs && r.host.position(r.now) == at
+        assert r.guests[0].cue == r.host.cue
+        r.guests[0].press(.Want { who: 0, playing: true }, r.now)
+        r.run(2.0)
+        assert r.host.position(r.now) > at + 8000
+        // Songs follow each other, and then it is quiet.
+        r.run(32.0)
+        assert r.host.cue.song == r.host.titled("Common")
+        // Chris has that one too, so only Bram has a copy.
+        assert r.guests[1].loads.is_empty() && r.guests[0].loads.len() == 1
+        r.run(25.0)
+        assert r.host.rules.shown.queue.is_empty() && r.host.loads.is_empty() && r.guests[0].loads.is_empty()
+    }
+}
+
+test "jam: whoever leaves has only their own songs, and takes them along" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        for title in ["Noon", "Dusk", "Common"] { r.host.press(.Add { who: JAM_HOST, song: r.host.titled(title) }, r.now) }
+        r.run(6.0)
+        assert r.guests[1].loads.len() == 1
+        r.guests[1].leave()
+        r.run(0.5)
+        assert r.guests[1].over && r.guests[1].loads.is_empty() && r.guests[1].infos.is_empty()
+        for t in r.guests[1].library().tracks { assert !t.borrowed }
+        // Dusk went with Chris. Common stays, since Anna has it too.
+        assert r.host.rules.shown.queue.len() == 2
+        assert r.host.titled("Dusk") == 0 && r.guests[0].titled("Dusk") == 0
+        assert r.guests[0].titled("Common") != 0
+        assert r.guests[0].people.len() == 2
+        // The song that is on may finish when its owner goes, for it is all here.
+        r.guests[0].leave()
+        r.run(0.5)
+        assert r.host.rules.shown.started && r.host.rules.shown.queue.len() == 2 && r.host.loads.len() == 1
+        // It is still in the list and goes on, until it has been played.
+        assert r.host.library().tracks.len() == 3
+        let at = r.host.position(r.now)
+        assert at > 0
+        r.run(1.0)
+        assert r.host.position(r.now) > at + 7000
+        r.run(60.0)
+        assert r.host.cue.song == r.host.titled("Common")
+        assert r.host.library().tracks.len() == 2 && r.host.titled("Noon") == 0
+        r.host.leave()
+        assert r.host.loads.is_empty()
+    }
+}
+
+test "jam: the end of the host is the end for all" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        r.host.press(.Add { who: JAM_HOST, song: r.host.titled("Dawn") }, r.now)
+        r.run(3.0)
+        assert r.guests[0].loads.len() == 1
+        r.host.leave()
+        r.run(0.2)
+        for g in r.guests { assert g.over && g.loads.is_empty() && g.library().tracks.len() == 2 }
+        assert r.guests[0].notice == "the host has ended the jam"
+    }
+}
+
+fn contains(all: [u8], s: str) -> bool {
+    let d: [u8] = s
+    let i: u64 = 0
+    while i + d.len() <= all.len() {
+        i = std.bytes.find_byte(all, i, all.len(), d[0])
+        if i + d.len() <= all.len() && std.bytes.eq(all[i..i + d.len()], d) { return true }
+        i += 1
+    }
+    false
+}
+
+test "jam: no file name, folder, comment or text behind the sound goes out" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        for s in r.guests[0].infos.clone() { r.host.press(.Add { who: JAM_HOST, song: s.name }, r.now) }
+        for _ in 0..r.host.infos.len() {
+            r.run(4.0)
+            r.host.press(.Skip { who: JAM_HOST, id: r.host.cue.entry }, r.now)
+        }
+        let said = r.said.view_of()
+        assert said.len() > 1_000_000
+        assert contains(said, "Noon") && contains(said, "Untitled")
+        for s in ["private", "home/", "tagless", "other name", ".flac", "bought by", "secret text", "0123456789"] { assert !contains(said, s) }
+    }
+}
+
+test "jam: a file that was replaced is not sent, and the jam goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        write_song("home/bram/private/b.flac", 77, 60, ["TITLE=Something private"], "")?
+        std.sys.Fs.remove("home/chris/private/c.flac")?
+        for title in ["Noon", "Dusk", "Dawn"] { r.host.press(.Add { who: JAM_HOST, song: r.host.titled(title) }, r.now) }
+        r.run(3.0)
+        assert r.host.rules.shown.queue.len() == 1
+        assert r.host.cue.song == r.host.titled("Dawn")
+        assert r.host.people.len() == 3
+    }
+}
+
+/// A stranger's line to the host, who has let nobody in by hand.
+fn stranger(mut r: Room) -> u64 {
+    r.host.lines.push(Line { id: 99, wire: Wire.new(), since: r.now })
+    r.host.lines.len() - 1
+}
+
+fn message(text: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(text.len().to_u32())
+    d.push_bytes(std.bytes.of_str(text))
+    d
+}
+
+test "jam: strangers get nowhere" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        let nonce = "0123456789abcdef0123456789abcdef"
+        let hello = message("hello\nprotocol 1\nnonce $nonce\nname Eve")
+        let lies = [
+            message("ping\nsent 1"), message("want\nsong 0123456789abcdef\nupto 1000"), message("add\nsong 0123456789abcdef"),
+            message("ticket\nticket $nonce"), message("ticket\nticket "), message("ticket"), message("hello\nprotocol 2\nnonce $nonce\nname Eve"),
+            message("hello\nprotocol 1\nnonce short\nname Eve"), message("hello\nprotocol 1\nnonce $nonce\nname "),
+            b"\xff\xff\xff\xff".to_vec(), b"\x00\x00\x00\x00".to_vec(), b"\x04\x00\x00\x00\xff\xfe\xfd\xfc".to_vec(), message("hello"), b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        ]
+        for lie in lies {
+            let i = stranger(mut r)
+            r.host.lines[i].wire.rx.push_bytes(lie)
+            for _ in 0..3 { r.host.step(r.now) }
+            if r.host.lines.find_index({ l => l.id == 99 }) is .Some(k) { assert !r.host.lines[k].wire.open }
+            r.host.lines.retain { l => l.id != 99 }
+            r.host.peers.retain { p => p.id != 99 }
+        }
+        // Without the secret there is no knocking, and nothing of the library is said.
+        let i = stranger(mut r)
+        r.host.lines[i].wire.rx.push_bytes(hello)
+        r.host.lines[i].wire.rx.push_bytes(message("prove\nproof ${prove(b"wrong", "guest", nonce, nonce)}"))
+        r.host.step(r.now)
+        assert r.host.knocking() is .None
+        assert !contains(r.host.lines[i].wire.tx, "Noon")
+        assert r.host.people.len() == 3
+    }
+}
+
+/// Whether the host hangs up on Bram when he sends this on his talk line, or on that for songs.
+fn hangs_up(sent: Vec<u8>, songs: bool) -> bool needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, flac.Error } {
+    let r = three()?
+    r.host.press(.Add { who: JAM_HOST, song: r.host.titled("Dawn") }, r.now)
+    r.run(1.0)
+    r.guests[0].lines[if songs { 1u64 } else { 0 }].wire.tx.push_bytes(sent)
+    r.run(0.3)
+    assert r.host.rules.shown.started
+    r.host.people.len() == 2
+}
+
+test "jam: members can only ask for what is on, and by its name" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        r.host.press(.Add { who: JAM_HOST, song: r.host.titled("Dawn") }, r.now)
+        r.run(1.0)
+        r.said.clear()
+        // Not in the queue; and of no jam at all.
+        for song in [show_name(r.host.titled("Common")), "0123456789abcdef"] { r.guests[1].ask_host("want\nsong $song\nupto 100000") }
+        r.run(0.2)
+        assert contains(r.said, "gone\nsong 0123456789abcdef")
+        assert contains(r.said, "gone\nsong ${show_name(r.host.titled("Common"))}")
+        assert r.host.people.len() == 3
+        for path in ["C:/Windows/win.ini", "../../a.flac", "\\\\pc\\share\\x", "0123456789abcde\u{0}", "", "0123456789ABCDEG"] {
+            assert hangs_up(message("want\nsong $path\nupto 100"), false)?
+        }
+        assert hangs_up(message("want\nsong 0123456789abcdef\nupto 99999999999999999999999"), false)?
+        assert hangs_up(message("want\nsong 0123456789abcdef\nupto 9999999999999"), false)?
+        assert hangs_up(message("share\nnonsense"), false)?
+        assert hangs_up(b"\xff\xff\xff\x7f".to_vec(), false)?
+        assert !hangs_up(message("sing\nloudly"), false)?
+        // Pieces: longer than the song, or past its end.
+        let piece = std.bytes.Bytes.new()
+        for x in [1u64, 90, 100] { piece.push_u64_le(x) }
+        piece.push_u32_le(20)
+        assert hangs_up(piece.into_vec(), true)?
+        assert hangs_up(Vec.filled(64, 0xffu8), true)?
+    }
+}
+
+test "jam: noise does no harm" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        r.host.press(.Add { who: JAM_HOST, song: r.host.titled("Noon") }, r.now)
+        r.run(0.5)
+        let x = seed | 1
+        for round in 0u64..40 {
+            let d: Vec<u8> = []
+            x = (x * 48_271 + 11) % 2_147_483_647
+            // Half of it has a length that fits, so that it is looked at.
+            let n = x % 300
+            if round % 2 == 0 { d.push_u32_le(n.to_u32()) }
+            for _ in 0..n {
+                x = (x * 48_271 + 11) % 2_147_483_647
+                d.push((x >> 8).to_u8())
+            }
+            for k in 0u64..2 { r.guests[0].lines[k].wire.rx.push_bytes(d) }
+            let i = stranger(mut r)
+            r.host.lines[i].wire.rx.push_bytes(d)
+            if r.host.lines.len() > 3 { r.host.lines[(x % 4)].wire.rx.push_bytes(d) }
+            r.run(0.02)
+            r.host.lines.retain { l => l.id != 99 }
+            r.host.peers.retain { p => p.id != 99 }
+        }
+    }
+}
+
+test "jam: a song that is damaged on purpose does no harm" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("x")?
+        write_song("x/a.flac", seed % 1000, 3, [], "")?
+        let r = open_reading("x/a.flac", info_of(folder("x")?, folder("x")?.tracks[0], 1, 2)) ?? return
+        let whole = r.part(0, 42)?
+        let at: u64 = 42
+        while at < r.size() {
+            let d = r.part(at, 32_768)?
+            at += d.len()
+            whole.push_bytes(d)
+        }
+        let x = seed | 1
+        for _ in 0..30 {
+            let bad = whole.clone()
+            for _ in 0..1 + x % 20 {
+                x = (x * 48_271 + 7) % 2_147_483_647
+                // The first bytes too, for a member can lie in the list as well.
+                let i = if x % 3 == 0 { 8 + x % 34 } else { x % bad.len() }
+                bad[i] = (x >> 7).to_u8()
+            }
+            let opened = try { Option.Some(Stream.of_memory(bad, bad.len())?) } catch { NotFlac {} => .None }
+            if move opened is .Some(s) {
+                let out: Vec<u8> = Vec.filled(40_000, 0u8)
+                for _ in 0..4 { let _ = s.read(mut out, 0, bad) ?? 0 }
+                let _ = s.seek(x % 30_000, bad) ?? false
+                let _ = s.read(mut out, 0, bad) ?? 0
+                s.close()
+            }
+        }
+    }
+}
+
+test "jam: an invite code survives being typed, and mistakes are seen" {
+    let v = Invite { addresses: [0xc0a8_0117, 0x6440_0102], secret: b"\x00\x01\xfe\xff\x10\x20\x30\x40\x50\x60".to_vec() }
+    let code = v.show()
+    assert code.starts_with("PULSE-")
+    assert read_invite(code) == .Some(v.clone())
+    assert read_invite(std.text.ascii_lower_str(code).replace("-", " ").replace("0", "o").replace("1", "l")) == .Some(v.clone())
+    let d: Vec<u8> = std.bytes.of_str(code)
+    let missed: u64 = 0
+    for i in 6..d.len() {
+        if d[i] == '-' { continue }
+        let bad = d.clone()
+        bad[i] = if d[i] == 'A' { 'B' } else { 'A' }
+        if read_invite(bad.to_str()?) is .Some(_) { missed += 1 }
+    }
+    assert missed == 0
+    for s in ["", "PULSE", "PULSE-", "hello there", "PULSE-0000"] { assert read_invite(s) is .None }
+    // Nowhere on the open internet.
+    assert read_invite(Invite { addresses: [0x0808_0808], secret: secret() }.show()) is .None
+    assert is_private(0xac10_0001) && !is_private(0xac20_0001) && !is_private(0x6480_0001)
+}

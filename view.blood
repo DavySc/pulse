@@ -82,6 +82,7 @@ pub fn draw(mut a: App, mut g: terminal.Grid) {
     a.place.list_h = (h - 1).saturating_sub(y + (if roomy { 1u64 } else { 0u64 }))
     draw_list(th, mut a, mut g, left, right)
     draw_foot(th, a, mut g, left, right, h - 1)
+    if a.jam is .Some(j) && j.panel { draw_jam(th, j, mut g) }
     if a.help { draw_help(th, mut g) }
 }
 
@@ -94,7 +95,8 @@ fn draw_logo(th: Theme, a: App, mut g: terminal.Grid, left: u64, right: u64, y: 
     let n = a.library.tracks.len()
     let minutes = a.library.seconds / 60
     let much = if minutes >= 60 { "${minutes / 60} h ${minutes % 60} min" } else { "$minutes min" }
-    let _ = put_right(mut g, right, y, "${songs(n)} · $much", ink(th.faint, th.ground))
+    let with = if a.jam is .Some(j) { j.with() } else { "" }
+    let _ = put_right(mut g, right, y, "$with${songs(n)} · $much", ink(th.faint, th.ground))
 }
 
 /// The song in three lines, of which a small screen shows two.
@@ -102,7 +104,7 @@ fn draw_song(th: Theme, a: App, mut g: terminal.Grid, left: u64, right: u64, y: 
     let room = right - left
     let .Some((track, _)) = a.player.now() else {
         let _ = put(mut g, left, y, room, "Nothing playing", bold(th.soft, th.ground))
-        let _ = put(mut g, left, y + 1, room, "Enter plays the selected song", ink(th.faint, th.ground))
+        let _ = put(mut g, left, y + 1, room, if a.jam is .Some(_) { "Enter adds the selected song" } else { "Enter plays the selected song" }, ink(th.faint, th.ground))
         return
     }
     let l = a.library
@@ -111,6 +113,10 @@ fn draw_song(th: Theme, a: App, mut g: terminal.Grid, left: u64, right: u64, y: 
     let by = "${l.get(t.artist)}  ·  ${l.get(t.album)}"
     if t.year > 0 { by.push(" (${t.year})") }
     let _ = put(mut g, left, y + 1, room, by, ink(th.soft, th.ground))
+    if a.jam is .Some(j) && !j.status.is_empty() {
+        let _ = put(mut g, left, y + (if g.rows < 22 { 1u64 } else { 2 }), room, j.status, ink(th.accent, th.ground))
+        return
+    }
     if g.rows < 22 { return }
     let tenths = t.rate / 100 % 10
     let khz = if tenths == 0 { "${t.rate / 1000}" } else { "${t.rate / 1000}.$tenths" }
@@ -213,7 +219,7 @@ fn draw_list(th: Theme, mut a: App, mut g: terminal.Grid, left: u64, right: u64)
             let track = row.to_u64()
             // In the queue a song counts by its place, and has no album above it to say who it is by.
             let number = if a.in_queue { i + 1 } else { a.library.tracks[track].number.to_u64() }
-            draw_track(th, a.library, mut g, left, right, y, track, number, i == a.selected, !a.in_queue && a.heard == .Some(track), a.in_queue)
+            draw_track(th, a.library, mut g, left, right, y, track, number, i == a.selected, !a.in_queue && a.heard == .Some(track), a.in_queue, if a.jam is .Some(j) && a.library.tracks[track].borrowed { j.party.name_of(a.library.tracks[track].owners) } else { "" })
         }
     }
     if a.rows.len() > p.list_h {
@@ -230,7 +236,7 @@ fn draw_album(th: Theme, l: Library, mut g: terminal.Grid, left: u64, right: u64
     let _ = put(mut g, x, y, end.saturating_sub(x), "  ${l.get(t.album)}", ink(th.soft, th.ground))
 }
 
-fn draw_track(th: Theme, l: Library, mut g: terminal.Grid, left: u64, right: u64, y: u64, track: u64, n: u64, selected: bool, heard: bool, artist: bool) {
+fn draw_track(th: Theme, l: Library, mut g: terminal.Grid, left: u64, right: u64, y: u64, track: u64, n: u64, selected: bool, heard: bool, artist: bool, whose: str) {
     let t = l.tracks[track]
     let bg = if selected { th.raised } else { th.ground }
     if selected { terminal.clear_rect(mut g, terminal.rect(left, y, right - left, 1), ink(th.text, bg)) }
@@ -238,6 +244,7 @@ fn draw_track(th: Theme, l: Library, mut g: terminal.Grid, left: u64, right: u64
     if n > 0 { number.push_u64_pad_start(n, 3, std.text.Char(' ')) }
     let _ = put(mut g, left, y, 4, if heard { "  ▶" } else { number }, ink(if heard { th.accent } else { th.faint }, bg))
     let end = put_right(mut g, right - 1, y, clock(t.seconds.to_u64()), ink(th.faint, bg)) - 2
+    if t.borrowed && !whose.is_empty() { end = put_right(mut g, end, y, whose, ink(th.soft, bg)) - 2 }
     let title = if heard { bold(th.playing, bg) } else { ink(th.text, bg) }
     let x = put(mut g, left + 5, y, end.saturating_sub(left + 5), l.get(t.title), title)
     if (artist || t.artist != t.album_artist) && x + 6 < end {
@@ -260,11 +267,13 @@ fn draw_foot(th: Theme, a: App, mut g: terminal.Grid, left: u64, right: u64, y: 
     if !(p.gain is .Album) { x = put_right(mut g, x.saturating_sub(2), y, if p.gain is .Song { "level songs" } else { "level off" }, ink(th.faint, th.ground)) }
     if !p.queue.is_empty() && !a.in_queue { x = put_right(mut g, x.saturating_sub(2), y, "${p.queue.len()} queued", ink(th.accent, th.ground)) }
     let room = x.saturating_sub(left + 2)
-    if !p.trouble.is_empty() && !a.typing { let _ = put(mut g, left, y, room, p.trouble, ink(TROUBLE, th.ground)) }
+    let (news, urgent) = if a.jam is .Some(j) { j.news() } else { ("", false) }
+    if !news.is_empty() && !a.typing { let _ = put(mut g, left, y, room, news, if urgent { bold(th.accent, th.ground) } else { ink(th.soft, th.ground) }) }
+    else if !p.trouble.is_empty() && !a.typing { let _ = put(mut g, left, y, room, p.trouble, ink(TROUBLE, th.ground)) }
     else if a.typing || !a.needle.is_empty() {
         let end = put(mut g, left, y, room, "/${a.needle}", ink(th.text, th.ground))
         if a.typing { let _ = put(mut g, end, y, 1, "▏", ink(th.accent, th.ground)) }
-    } else { let _ = put(mut g, left, y, room, if a.in_queue { "enter play   x remove   J K move   tab back" } else { "space pause   ←→ seek   n next   a queue   / find   ? keys" }, ink(th.faint, th.ground)) }
+    } else { let _ = put(mut g, left, y, room, if a.jam is .Some(_) { if a.in_queue { "tab back to the songs" } else { "enter add   space pause   n skip   i people and code   / find   q leave" } } else if a.in_queue { "enter play   x remove   J K move   tab back" } else { "space pause   ←→ seek   n next   a queue   / find   ? keys" }, ink(th.faint, th.ground)) }
 }
 
 const KEYS: [(str, str); 18] = [
@@ -286,5 +295,44 @@ fn draw_help(th: Theme, mut g: terminal.Grid) {
         let (key, what) = KEYS[i]
         let _ = put(mut g, x + 3, y + 1 + i, 8, key, bold(th.accent, th.raised))
         let _ = put(mut g, x + 11, y + 1 + i, w.saturating_sub(13), what, ink(th.text, th.raised))
+    }
+}
+
+/// Who else is here, for the top of the screen.
+fn JamRoom.with(j: JamRoom) -> str {
+    let others = [name.clone() for (who, name) in j.party.people if who != j.party.who]
+    if others.is_empty() { "jam · " } else { "jam with ${std.text.join(others, ", ")} · " }
+}
+
+/// What to say at the foot, and whether it asks for an answer.
+fn JamRoom.news(j: JamRoom) -> (str, bool) {
+    if j.party.knocking() is .Some(name) { return ("$name wants to join: y lets them in, x does not", true) }
+    (j.notice.clone(), false)
+}
+
+fn draw_jam(th: Theme, j: JamRoom, mut g: terminal.Grid) {
+    let lines: Vec<str> = []
+    if j.party.hosting {
+        lines.push("Friends join with")
+        lines.push("pulse --join ${j.code}")
+        lines.push("")
+    }
+    for (who, name) in j.party.people {
+        let n: u64 = 0
+        for s in j.party.infos { if (s.owners & who) != 0 { n += 1 } }
+        lines.push("$name  ${songs(n)}")
+    }
+    if j.party.people.is_empty() { lines.push("Waiting to be let in") }
+    lines.push("")
+    lines.push("i hides this")
+    let w: u64 = 0
+    for s in lines { w = std.num.max(w, width(s)) }
+    w = std.num.min(w + 6, g.cols)
+    let h = std.num.min(lines.len() + 2, g.rows)
+    let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 2)
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, h), ink(th.text, th.raised))
+    for i in 0..std.num.min(lines.len(), h.saturating_sub(2)) {
+        let style = if j.party.hosting && i == 1 { bold(th.accent, th.raised) } else { ink(th.text, th.raised) }
+        let _ = put(mut g, x + 3, y + 1 + i, w.saturating_sub(4), lines[i], style)
     }
 }

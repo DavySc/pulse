@@ -1,12 +1,12 @@
-# The trial of listening together on Windows. It publishes nothing.
-name: jam trial
+# Tries listening together on Windows, and makes a program to try it at home. It publishes nothing.
+name: jam
 on:
   push:
     branches: [claude/eager-pascal-qe1nsg]
 permissions:
   contents: read
 jobs:
-  jam-trial:
+  jam:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -26,8 +26,18 @@ jobs:
           & $env:RUNNER_TEMP\blood.ps1 -Version 0.0.26 -ExpectedSha256 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
           "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
-      - run: blood build pulse.jam_trial.main -o jam.exe
-      - run: python jam_trial.py .\jam.exe
+      - run: blood build pulse.main -o pulse.exe
+        env:
+          # For other processors than the one it is built on.
+          BLOOD_CPU: generic
+      - run: pip install pywinpty==3.0.2 pyte==0.8.2 numpy soundfile
+      - run: python jam_check.py .\pulse.exe
+        env:
+          PYTHONIOENCODING: utf-8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulse-jam-test
+          path: pulse.exe
   jam-spec:
     runs-on: ubuntu-latest
     timeout-minutes: 30

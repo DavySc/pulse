@@ -112,9 +112,9 @@ pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
             j.drop_orphans()
         },
         .Ready { who, id } => if (j.here & who) == 0 { answer = .Refused } else if j.is_on(id) { j.ready |= who } else { answer = .Late },
-        .Skip { who, id } => if (j.here & who) == 0 { answer = .Refused } else if j.is_on(id) { j.pass() } else { answer = .Late },
-        .Want { who, playing } => if (j.here & who) == 0 { answer = .Refused } else { j.shown.playing = playing },
-        .Add { who, song } => if (j.here & who) == 0 { answer = .Refused } else if !j.is_owned(song) { answer = .NoSuchSong } else {
+        .Skip { who, id } => if !j.has_say(who) { answer = .Refused } else if j.is_on(id) { j.pass() } else { answer = .Late },
+        .Want { who, playing } => if !j.has_say(who) { answer = .Refused } else { j.shown.playing = playing },
+        .Add { who, song } => if !j.has_say(who) { answer = .Refused } else if !j.is_owned(song) { answer = .NoSuchSong } else {
             j.shown.queue.push(Entry { id: j.next, song })
             j.next += 1
         },
@@ -140,6 +140,9 @@ pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
     j.forget()
     answer
 }
+
+/// The host has a say, and all who are here.
+fn Jam.has_say(j: Jam, who: u8) -> bool { ((j.here | JAM_HOST) & who) != 0 }
 
 /// Whether this entry is the one that is on, or that is waited for.
 fn Jam.is_on(j: Jam, id: u32) -> bool { !j.shown.queue.is_empty() && j.shown.queue[0].id == id }

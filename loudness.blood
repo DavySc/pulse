@@ -25,10 +25,13 @@ fn number_in(s: str) -> Option<f32> {
     if n > -1000.0 && n < 1000.0 { .Some(n) } else { .None }
 }
 
-fn factor_of(t: Track, g: Gain) -> f32 {
+fn factor_of(t: Track, g: Gain) -> f32 { factor(t.track_gain, t.album_gain, g) }
+
+/// The one that counts, or the other if a file only has that.
+fn factor(song: f32, album: f32, g: Gain) -> f32 {
     let f = match g {
-        .Album => if t.album_gain > 0.0 { t.album_gain } else { t.track_gain },
-        .Song => if t.track_gain > 0.0 { t.track_gain } else { t.album_gain },
+        .Album => if album > 0.0 { album } else { song },
+        .Song => if song > 0.0 { song } else { album },
         .Off => 0.0f32,
     }
     if f > 0.0 { f } else { 1.0 }

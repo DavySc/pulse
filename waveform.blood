@@ -46,7 +46,7 @@ pub fn Waveform.step(mut w: Waveform, budget: u64) needs { std.sys.Fs } {
     let .Some(s) = std.mem.replace(mut w.stream, .None) else { return }
     while std.perf.now_ns() < until {
         // A file that cannot be read any more has had its say; the player reports it.
-        let at = s.next_frame() ?? Option.None
+        let at = s.next_frame([]) ?? Option.None
         let .Some(first) = at else { return s.close() }
         w.add(s, first)
     }

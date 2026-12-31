@@ -1,0 +1,106 @@
+/// The connections of a jam. They never wait, so that the loop that keeps the music going can look after them too.
+namespace pulse
+
+linear struct Plug { id: u32, fd: std.os.Fd, ended: bool = false }
+
+pub linear struct Ports {
+    /// Where the host lets people in.
+    door: Option<std.os.Fd> = .None
+    plugs: Vec<Plug> = []
+    next: u32 = 1
+}
+
+pub fn Ports.close(move n: Ports) needs { std.sys.Net } {
+    let Ports { door, plugs, .. } = move n
+    if move door is .Some(d) { std.sys.Net.close_quiet(move d) }
+    for x in move plugs {
+        let Plug { fd, .. } = move x
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Opens the door of the host.
+pub fn open_door() -> Ports needs { std.sys.Net } fails { std.sys.IoError } {
+    let d = std.sys.Net.listen(std.sys.SocketAddr.unspecified(JAM_PORT), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move d)
+    std.sys.Net.set_nonblocking(d, true)?
+    Ports { door: .Some(move d) }
+}
+
+/// Connects to the host: one line for messages and one for songs. Tries each address of the code.
+pub fn go_to(addresses: Vec<u32>, mut p: Party) -> Option<Ports> needs { std.sys.Net } {
+    for ip in addresses {
+        let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), JAM_PORT)
+        let n = Ports {}
+        let ok = try {
+            for role in [Role.Talk, .Songs] {
+                let fd = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+                n.plugs.push(Plug { id: n.next, fd: move fd })
+                std.sys.Net.set_nonblocking(n.plugs[n.plugs.len() - 1].fd, true)?
+                p.lines.push(Line { id: n.next, wire: Wire.new(), role, since: 0.0 })
+                n.next += 1
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(move n) }
+        n.close()
+        p.lines.clear()
+    }
+    .None
+}
+
+/// Lets people in and carries what there is to carry.
+pub fn Ports.pump(mut n: Ports, mut p: Party, now: f64) needs { std.sys.Net, std.os.Libc } {
+    if n.door is .Some(door) {
+        for _ in 0..4 {
+            let came = try { Option.Some(std.sys.Net.accept_nonblocking(door)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(fd) = move came else { break }
+            // Only from a network that is private, whatever the router lets through.
+            if n.plugs.len() >= 24 || !is_private(std.os.peer_addr(fd) ?? 0) {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            n.plugs.push(Plug { id: n.next, fd: move fd })
+            p.lines.push(Line { id: n.next, wire: Wire.new(), since: now })
+            n.next += 1
+        }
+    }
+    let i: u64 = 0
+    while i < n.plugs.len() {
+        let id = n.plugs[i].id
+        let k = p.lines.find_index({ l => l.id == id })
+        let keep = if k is .Some(j) { n.plugs[i].carry(mut p.lines[j].wire) } else { false }
+        if keep { i += 1 } else {
+            let Plug { fd, .. } = n.plugs.remove(i) ?? return
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// False when the line is closed and all has been said.
+fn Plug.carry(mut x: Plug, mut w: Wire) -> bool needs { std.sys.Net } {
+    // What came before the end was looked at in the step in between.
+    if x.ended { w.break_off() }
+    while !w.tx.is_empty() {
+        let sent = try { std.sys.Net.send_from(x.fd, w.tx, 0)? } catch { e => {
+            if !(e.kind is .WouldBlock) {
+                w.break_off()
+                w.tx.clear()
+            }
+            0u64
+        } }
+        if sent == 0 { break }
+        w.tx.consume(sent)
+    }
+    if !w.open { return !w.tx.is_empty() }
+    for _ in 0..4 {
+        if w.rx.len() > 4 * TALK_MAX || x.ended { break }
+        let got = try { Option.Some(std.sys.Net.recv_upto(x.fd, mut w.rx, TALK_MAX)?) } catch { e => {
+            if !(e.kind is .WouldBlock) { x.ended = true }
+            .None
+        } }
+        let .Some(n) = got else { break }
+        if n == 0 { x.ended = true }
+    }
+    true
+}

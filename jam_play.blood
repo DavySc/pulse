@@ -1,0 +1,183 @@
+/// The sound of a jam: puts each sample on the card so that it is heard when all the others hear it.
+///
+/// The card plays by its own clock. When a block of the ring has been played shows when the first one began, and so
+/// when each block that is written now will be heard. To what is due then the song is fitted: it begins in the middle
+/// of a block if need be, and if the card is a little fast or slow, a block has one sample less or more.
+namespace pulse
+
+/// What the ear is allowed to be off before it is corrected, and before it jumps, in seconds.
+const NEAR: f64 = 0.0005
+const FAR: f64 = 0.1
+
+pub linear struct Beat {
+    stream: Option<Stream> = .None
+    /// What `stream` is for, and the next sample of it to be written.
+    cue: Cue = Cue {}
+    next: u64 = 0
+    going: bool = false
+    /// When block 0 of the card began, by the own clock, seen from each of the last blocks.
+    seen: Vec<f64> = []
+    base: f64 = 0.0
+    error: f64 = 0.0
+    /// When the card did not answer: not to be asked again before this.
+    later: f64 = 0.0
+    /// Blocks in which a sample was left out or doubled, and how often there was nothing to play in time.
+    fixed: u64 = 0
+    dry: u64 = 0
+}
+
+pub fn Beat.close(move b: Beat) needs { std.sys.Fs } {
+    let Beat { stream, .. } = move b
+    if move stream is .Some(s) { s.close() }
+}
+
+fn Beat.take_stream(mut b: Beat, move s: Option<Stream>) needs { std.sys.Fs } {
+    if std.mem.replace(mut b.stream, move s) is .Some(old) { old.close() }
+}
+
+/// Forgets what the card was doing: it starts anew.
+fn Beat.restart(mut b: Beat, mut pl: Player) needs { WaveOut } {
+    pl.device.flush()
+    b.seen.clear()
+    b.error = 0.0
+    b.going = false
+}
+
+/// Keeps the card fed with what the jam says is due. `now` is the own clock.
+pub fn Beat.play(mut b: Beat, mut pl: Player, p: Party, now: f64) needs { std.sys.Fs, WaveOut } {
+    let shown = p.shown()
+    if shown.queue.is_empty() && pl.device.h == 0 { return }
+    let song = if shown.queue.is_empty() { 0u64 } else { shown.queue[0].song }
+    let info = p.info(song)
+    if info is .Some(i) {
+        // Opened while the song is waited for, so that it takes no time when it begins.
+        let l = Layout { rate: p.infos[i].rate, channels: p.infos[i].channels, ..no_layout() }
+        if !pl.device.fits(l) {
+            if now < b.later { return }
+            b.restart(mut pl)
+            let opened = try { pl.device.open(l)?; true } catch { NoDevice {} => false }
+            if !opened {
+                b.later = now + 3_000_000_000.0
+                pl.trouble = "The sound device does not answer"
+                return
+            }
+            pl.trouble = ""
+            pl.set_volume(pl.volume, pl.muted)
+        }
+    }
+    if pl.device.h == 0 { return }
+    if p.cue != b.cue {
+        b.restart(mut pl)
+        b.cue = p.cue
+        b.take_stream(.None)
+    }
+    let was = pl.device.done
+    pl.device.poll()
+    let block = pl.device.frames.to_f64() / pl.device.rate.to_f64() * 1_000_000_000.0
+    if pl.device.done > was {
+        if pl.device.idle() {
+            // It ran dry, and starts whenever it gets something.
+            b.dry += 1
+            b.restart(mut pl)
+        } else {
+            // The end of a block is always seen too late and never too early: the earliest is right.
+            if b.seen.len() >= 50 { let _ = b.seen.remove(0) ?? 0.0 }
+            b.seen.push(now - pl.device.done.to_f64() * block)
+            b.base = b.seen[0]
+            for s in b.seen { b.base = std.num.min(b.base, s) }
+        }
+    }
+    while !pl.device.full() {
+        pl.block.resize_u8(pl.device.block_bytes(), 0)
+        for i in 0..pl.block.len() { pl.block[i] = 0 }
+        if b.cue.runs && b.seen.len() >= 4 && info is .Some(i) {
+            let heard = p.time(b.base + pl.device.written.to_f64() * block)
+            b.fill(mut pl, p, i, heard) ?? { b.going = false }
+        }
+        let ok = try { pl.device.write(pl.block)?; true } catch { NoDevice {} => false }
+        if !ok {
+            pl.device.close()
+            b.restart(mut pl)
+            b.later = now + 1_000_000_000.0
+            return
+        }
+    }
+}
+
+fn no_layout() -> Layout {
+    Layout { rate: 0, channels: 0, bits: 16, min_block: 0, max_block: 0, total: 0, info: [0u8; 34], tags_at: 0, tags_len: 0, picture_at: 0, picture_len: 0, first: 0 }
+}
+
+/// Fills one block, which will be heard from `heard` on, in jam time.
+fn Beat.fill(mut b: Beat, mut pl: Player, p: Party, info: u64, heard: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frames = pl.device.frames
+    let rate = pl.device.rate.to_f64()
+    let total = p.infos[info].total
+    let due = (heard - b.cue.at) * rate / 1_000_000_000.0 + b.cue.sample.to_f64()
+    if due + frames.to_f64() <= b.cue.sample.to_f64() || due >= total.to_f64() { return }
+    let own = p.own_track(b.cue.song)
+    if b.stream is .None {
+        let opened = try {
+            Option.Some(if own is .Some(t) { Stream.open(p.own.path(t))? } else {
+                let k = p.load_at(b.cue.song) ?? return
+                Stream.of_memory(p.loads[k].bytes, p.loads[k].size)?
+            })
+        } catch { std.sys.IoError { .. } | NotFlac {} => .None }
+        b.take_stream(move opened)
+        b.going = false
+    }
+    let .Some(s) = std.mem.replace(mut b.stream, .None) else { return }
+    let result = if p.load_at(b.cue.song) is .Some(k) { try b.write_part(mut s, mut pl, p.loads[k].bytes, due, frames, rate, total) }
+        else { try b.write_part(mut s, mut pl, [], due, frames, rate, total) }
+    b.take_stream(.Some(move s))
+    result?
+    if p.own_factor(pl.gain, info) != 1.0 {
+        let n = pl.block.len()
+        amplify(mut pl.block, 0, n, p.own_factor(pl.gain, info))
+    }
+}
+
+fn Party.own_factor(p: Party, g: Gain, info: u64) -> f32 {
+    let s = p.infos[info]
+    factor(s.track_gain, s.album_gain, g)
+}
+
+fn Beat.write_part(mut b: Beat, mut s: Stream, mut pl: Player, src: [u8], due: f64, frames: u64, rate: f64, total: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stride = pl.device.channels.to_u64() * 4
+    let here = if s.fd is .Some(_) { s.size } else { src.len() }
+    let off = b.next.to_f64() - due
+    if b.going && (off > FAR * rate || off < -FAR * rate) { b.going = false }
+    let quiet: u64 = 0
+    if !b.going {
+        // Begin where the others are: at the start, or further on for who comes late.
+        let want = std.num.max(due, b.cue.sample.to_f64()).to_u64()
+        // Far enough into what has come in.
+        let part = want.to_f64() / total.to_f64() * s.size.to_f64()
+        if here < s.size && here.to_f64() < part * 1.1 + (2 * s.window_max).to_f64() { return }
+        if !s.seek(want, src)? { return }
+        b.next = want
+        b.error = 0.0
+        b.going = true
+        quiet = std.num.min(std.num.max(want.to_f64() - due, 0.0).to_u64(), frames)
+    } else { b.error = b.error * 0.95 + off * 0.05 }
+    if !s.has_next(here) {
+        b.dry += 1
+        b.going = false
+        return
+    }
+    let take = frames - quiet
+    let more = take == frames && b.error < -NEAR * rate
+    let less = take == frames && b.error > NEAR * rate
+    let n = if more { take + 1 } else if less { take - 1 } else { take }
+    let got: Vec<u8> = Vec.filled(n * stride, 0u8)
+    let end = s.read(mut got, 0, src)?
+    b.next += n
+    // One sample is left out, or played twice, in the middle of the block.
+    let half = if more || less { n / 2 * stride } else { got.len() }
+    let to = quiet * stride
+    for i in 0..half { pl.block[to + i] = got[i] }
+    if more { for i in half + stride..got.len() { pl.block[to + i - stride] = got[i] } }
+    if less { for i in half - stride..got.len() { pl.block[to + i + stride] = got[i] } }
+    if more || less { b.fixed += 1 }
+    let _ = end
+}

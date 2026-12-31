@@ -1,0 +1,131 @@
+/// Who gets into a jam: the invite code, the proof that one knows it, and the networks it works on.
+namespace pulse
+
+/// The port of the host. It is always the same, so that a private network can be told to let through only this.
+const JAM_PORT: u16 = 7857
+/// Letters and digits that are not taken for one another.
+const CODE_LETTERS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+const SECRET_LEN: u64 = 10
+
+@derive(Eq, Show)
+pub struct Invite { addresses: Vec<u32>, secret: Vec<u8> }
+
+/// Whether this address is in a home network, a private one such as Tailscale, or this computer. A jam works
+/// nowhere else: nothing between homes is encrypted by pulse itself.
+pub fn is_private(ip: u32) -> bool {
+    let (a, b) = (ip >> 24, (ip >> 16) & 255)
+    a == 10 || a == 127 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b < 128)
+}
+
+/// The addresses to put into a code, the likeliest first: at most three.
+fn best_addresses(all: Vec<std.sys.Ipv4Addr>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    // Virtual machines like to use 172.16 and up, so those come last.
+    for first in [192u32, 10, 100, 172] {
+        for a in all {
+            let ip = a.bits()
+            if out.len() < 3 && (ip >> 24) == first && is_private(ip) && !out.contains(ip) { out.push(ip) }
+        }
+    }
+    out
+}
+
+/// "PULSE-7KQ2-…": the number of addresses, the addresses, the secret, and a byte that tells typing mistakes.
+pub fn Invite.show(v: Invite) -> str {
+    let d: Vec<u8> = [v.addresses.len().to_u8()]
+    for a in v.addresses { d.push_u32_be(a) }
+    d.push_bytes(v.secret)
+    d.push(crc8(d))
+    let out = "PULSE"
+    let letters: [u8] = CODE_LETTERS
+    let (bits, have, n) = (0u32, 0u32, 0u64)
+    for i in 0..d.len() + 1 {
+        if i < d.len() {
+            bits = ((bits << 8) | d[i].to_u32()) & 0xffff
+            have += 8
+        } else if have > 0 && have < 5 {
+            bits <<= 5 - have
+            have = 5
+        }
+        while have >= 5 {
+            have -= 5
+            if n % 4 == 0 { out.push("-") }
+            out.push_byte(letters[((bits >> have) & 31).to_u64()])
+            n += 1
+        }
+    }
+    out
+}
+
+/// Reads a code as people type it: in any case, with or without the dashes. None if it cannot be right.
+pub fn read_invite(text: str) -> Option<Invite> {
+    let line = std.text.ascii_lower_str(text.trim())
+    let from: u64 = if line.starts_with("pulse") { 5 } else { 0 }
+    if line.len() > 100 { return .None }
+    let letters: [u8] = CODE_LETTERS
+    let d: Vec<u8> = []
+    let (bits, have) = (0u32, 0u32)
+    let raw: [u8] = line
+    for b in raw[from..] {
+        if b == '-' || b == ' ' { continue }
+        let c = if b == 'o' { 48u8 } else if b == 'i' || b == 'l' { 49u8 } else if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        let i = std.bytes.find_byte(letters, 0, letters.len(), c)
+        if i == letters.len() { return .None }
+        bits = ((bits << 5) | i.to_u32()) & 0xffff
+        have += 5
+        if have >= 8 {
+            have -= 8
+            d.push(((bits >> have) & 255).to_u8())
+        }
+    }
+    if d.is_empty() { return .None }
+    let n = d[0].to_u64()
+    let len = 1 + n * 4 + SECRET_LEN
+    if n == 0 || n > 3 || d.len() != len + 1 || crc8(d.view_of()[0..len]) != d[len] { return .None }
+    let addresses = [std.bytes.load_u32_be(d, 1 + i * 4) for i in 0..n]
+    for a in addresses { if !is_private(a) { return .None } }
+    .Some(Invite { addresses, secret: d.slice(1 + n * 4, len) })
+}
+
+/// What only someone who knows the secret can say. `role` keeps one side from repeating the other's.
+fn prove(secret: [u8], role: str, guest_nonce: str, host_nonce: str) -> str {
+    hex(std.crypto.hmac_sha256(secret, std.bytes.of_str("pulse jam 1 $role $guest_nonce $host_nonce")))
+}
+
+/// Compares without telling by the time it takes how much was right.
+fn same_secret(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
+
+fn hex(d: [u8]) -> str {
+    let out = ""
+    for b in d {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out
+}
+
+fn random_hex(bytes: u64) -> str needs { std.sys.Random } { hex(std.sys.Random.bytes(bytes) ?? []) }
+
+/// What a song is called in a jam: drawn anew for each jam, so it says nothing and fits no other. Never 0.
+fn random_name() -> u64 needs { std.sys.Random } {
+    let d = std.sys.Random.bytes(8) ?? []
+    if d.len() < 8 { 0 } else { std.bytes.load_u64_be(d, 0) | 1 }
+}
+
+fn show_name(name: u64) -> str {
+    let d: Vec<u8> = []
+    d.push_u64_be(name)
+    hex(d)
+}
+
+/// Exactly 16 hexadecimal digits, or it is no name of a song: a path or anything else never gets further.
+fn read_name(s: str) -> Option<u64> {
+    if s.len() != 16 { return .None }
+    let n: u64 = 0
+    let d: [u8] = s
+    for b in d {
+        let x = std.enc.hex_nibble(b) ?? return .None
+        n = (n << 4) | x.to_u64()
+    }
+    .Some(n)
+}

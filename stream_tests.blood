@@ -33,13 +33,13 @@ fn check_file(bits: u8, rate: u32) needs { std.sys.Fs } fails { std.sys.IoError,
     let s = Stream.open(path)?
     defer s.close()
     let got: Vec<u8> = Vec.filled(want.len() + 800, 0u8)
-    assert s.read(mut got, 0)? == want.len()
+    assert s.read(mut got, 0, [])? == want.len()
     assert std.bytes.eq(got.view_of()[0..want.len()], want)
     assert s.lost == 0
     for at in [0u64, 1, 4095, 4096, 50_000, 99_999, 100_002, 12_345, 100_003] {
-        s.seek(at)?
+        let _ = s.seek(at, [])?
         let part: Vec<u8> = Vec.filled(8000, 0u8)
-        let n = s.read(mut part, 0)?
+        let n = s.read(mut part, 0, [])?
         assert n == std.num.min<u64>(8000, (frames - at) * 8)
         assert std.bytes.eq(part.view_of()[0..n], want.view_of()[at * 8..at * 8 + n])
     }
@@ -60,7 +60,7 @@ test "a damaged frame is skipped" {
         let s = Stream.open(path)?
         defer s.close()
         let got: Vec<u8> = Vec.filled(40_960 * 8, 0u8)
-        assert s.read(mut got, 0)? == 36_864 * 8
+        assert s.read(mut got, 0, [])? == 36_864 * 8
         assert s.lost >= 1
     }
 }

@@ -40,18 +40,8 @@ fn fetch(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) needs { std
     let _ = std.sys.Fs.read_at(fd, at, len, mut buf)?
 }
 
-/// Walks the metadata blocks. Pictures and padding are stepped over; only where the cover is gets noted.
-fn read_layout(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Layout needs { std.sys.Fs } fails { std.sys.IoError, NotFlac } {
-    fetch(fd, 0, 10, mut buf)?
-    let at: u64 = 0
-    if buf.len() == 10 && std.bytes.eq(buf.view_range(0, 3), b"ID3") {
-        // An ID3v2 tag in front, which FLAC does not have but some programs write.
-        for i in 6..10 { at = (at << 7) | (buf.byte(i) & 127).to_u64() }
-        at += 10
-    }
-    fetch(fd, at, 42, mut buf)?
-    if buf.len() < 42 || !std.bytes.eq(buf.view_range(0, 4), b"fLaC") || (buf.byte(4) & 127) != 0 { fail NotFlac {} }
-    let d = buf.view_of()
+/// STREAMINFO, which starts at byte 8.
+fn layout_of(d: [u8]) -> Layout {
     let word = std.bytes.load_u64_be(d, 18)
     let l = Layout {
         rate: (word >> 44).to_u32()
@@ -68,6 +58,22 @@ fn read_layout(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Layout needs { std.sy
         first: 0
     }
     for i in 0..34 { l.info[i] = d[8 + i] }
+    l
+}
+
+/// Walks the metadata blocks. Pictures and padding are stepped over; only where the cover is gets noted.
+fn read_layout(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Layout needs { std.sys.Fs } fails { std.sys.IoError, NotFlac } {
+    fetch(fd, 0, 10, mut buf)?
+    let at: u64 = 0
+    if buf.len() == 10 && std.bytes.eq(buf.view_range(0, 3), b"ID3") {
+        // An ID3v2 tag in front, which FLAC does not have but some programs write.
+        for i in 6..10 { at = (at << 7) | (buf.byte(i) & 127).to_u64() }
+        at += 10
+    }
+    fetch(fd, at, 42, mut buf)?
+    if buf.len() < 42 || !std.bytes.eq(buf.view_range(0, 4), b"fLaC") || (buf.byte(4) & 127) != 0 { fail NotFlac {} }
+    let d = buf.view_of()
+    let l = layout_of(d)
     if l.rate == 0 || l.max_block == 0 { fail NotFlac {} }
     let last = d[4] >= 128
     at += 42
@@ -91,6 +97,15 @@ fn read_layout(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Layout needs { std.sy
         at += len
     }
     l.first = at
+    l
+}
+
+/// What the first 42 bytes of a song from memory say. It may have nothing before the sound but STREAMINFO.
+fn memory_layout(d: [u8]) -> Layout fails { NotFlac } {
+    if d.len() < 42 || !std.bytes.eq(d[0..8], b"fLaC\x80\x00\x00\x22") { fail NotFlac {} }
+    let l = layout_of(d)
+    if l.rate == 0 || l.max_block == 0 { fail NotFlac {} }
+    l.first = 42
     l
 }
 
@@ -152,7 +167,8 @@ fn read_head(d: [u8], l: Layout) -> Option<Head> {
 }
 
 pub linear struct Stream {
-    fd: std.os.Fd
+    /// None for a song that is only in memory; then whoever reads hands over the bytes, `src`.
+    fd: Option<std.os.Fd>
     decoder: flac.Decoder
     layout: Layout
     /// The end of the last frame.
@@ -177,7 +193,7 @@ fn Stream.stride(s: Stream) -> u64 { s.width() * s.layout.channels.to_u64() }
 
 pub fn Stream.close(move s: Stream) needs { std.sys.Fs } {
     let Stream { fd, .. } = move s
-    std.sys.Fs.close_quiet(move fd)
+    if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
 }
 
 pub fn Stream.open(path: str) -> Stream needs { std.sys.Fs } fails { std.sys.IoError, NotFlac } {
@@ -195,17 +211,34 @@ pub fn Stream.open(path: str) -> Stream needs { std.sys.Fs } fails { std.sys.IoE
     window.clear()
     // A frame is at most a little larger than its samples; the window must hold one and the next header.
     let window_max = std.num.max(WINDOW, 2 * (decoder.max_frame_bytes() + 1024))
-    Stream { fd: move fd, decoder: move decoder, layout, size, window: move window, window_max, at: layout.first, pos: 0 }
+    Stream { fd: .Some(move fd), decoder: move decoder, layout, size, window: move window, window_max, at: layout.first, pos: 0 }
+}
+
+/// The song in memory that starts with `head`: the mark, STREAMINFO and nothing else, before `size` bytes in all.
+pub fn Stream.of_memory(head: [u8], size: u64) -> Stream fails { NotFlac } {
+    let layout = memory_layout(head)?
+    let decoder = flac.Decoder.from_streaminfo(layout.info) catch { _ => fail NotFlac {} }
+    let window_max = std.num.max(WINDOW, 2 * (decoder.max_frame_bytes() + 1024))
+    Stream { fd: .None, decoder: move decoder, layout, size, window: std.bytes.Bytes.new(), window_max, at: layout.first, pos: 0 }
+}
+
+/// Whether so much of the song is here that the next block can be read.
+pub fn Stream.has_next(s: Stream, here: u64) -> bool { here >= s.size || here >= s.at + s.pos + s.window_max }
+
+/// Appends up to `len` bytes at `at` to the window.
+fn Stream.pull(mut s: Stream, at: u64, len: u64, src: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.fd is .Some(fd) { let _ = std.sys.Fs.read_at(fd, at, len, mut s.window)? }
+    else if at < src.len() { s.window.push_bytes(src[at..std.num.min(at + len, src.len())]) }
 }
 
 /// Makes the window start at the next frame and be as full as it gets.
-fn Stream.refill(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Stream.refill(mut s: Stream, src: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.window.consume(s.pos)
     s.at += s.pos
     s.pos = 0
     let end = s.at + s.window.len()
     let want = std.num.min(s.window_max - s.window.len(), s.size.saturating_sub(end))
-    if want > 0 { let _ = std.sys.Fs.read_at(s.fd, end, want, mut s.window)? }
+    if want > 0 { s.pull(end, want, src)? }
 }
 
 /// The next frame header in the window at or after `from`; with `sample`, only one for that sample.
@@ -225,10 +258,10 @@ fn Stream.find_head(s: Stream, from: u64, sample: Option<u64>) -> Option<(u64, H
 
 /// Decodes the next frame into `pcm` and says which sample it starts with; `None` at the end.
 /// A damaged frame is skipped, so the song goes on after it.
-fn Stream.next_frame(mut s: Stream) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Stream.next_frame(mut s: Stream, src: [u8]) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
     s.taken = 0
     while true {
-        if s.window.len() - s.pos < s.window_max / 2 { s.refill()? }
+        if s.window.len() - s.pos < s.window_max / 2 { s.refill(src)? }
         let whole = s.at + s.window.len() >= s.size
         let .Some((start, h)) = s.find_head(s.pos, .None) else {
             s.pcm.clear()
@@ -238,7 +271,7 @@ fn Stream.next_frame(mut s: Stream) -> Option<u64> needs { std.sys.Fs } fails { 
         }
         if start > s.pos {
             s.pos = start
-            if !whole { s.refill()? }
+            if !whole { s.refill(src)? }
         }
         let from = s.pos + h.len
         let end: u64 = 0
@@ -264,15 +297,16 @@ fn Stream.next_frame(mut s: Stream) -> Option<u64> needs { std.sys.Fs } fails { 
     .None
 }
 
-/// Moves to exactly `sample`, by halving the file until what is left fits the window.
-pub fn Stream.seek(mut s: Stream, sample: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Moves to exactly `sample`, by halving the file until what is left fits the window. False if it is not there.
+pub fn Stream.seek(mut s: Stream, sample: u64, src: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let target = if s.layout.total > 0 { std.num.min(sample, s.layout.total) } else { sample }
     let lo = s.layout.first
     let hi = s.size
     let lo_sample: u64 = 0
     while hi - lo > WINDOW / 2 {
         let mid = lo + (hi - lo) / 2
-        fetch(s.fd, mid, s.window_max, mut s.window)?
+        s.window.clear()
+        s.pull(mid, s.window_max, src)?
         match s.find_head(0, .None) {
             .Some((i, h)) if h.sample <= target && h.sample >= lo_sample && mid + i < hi => {
                 lo = mid + i
@@ -285,23 +319,24 @@ pub fn Stream.seek(mut s: Stream, sample: u64) needs { std.sys.Fs } fails { std.
     s.at = lo
     s.pos = 0
     while true {
-        let .Some(first) = s.next_frame()? else { return }
+        let .Some(first) = s.next_frame(src)? else { return false }
         let n = s.pcm.len() / s.stride()
         if first + n > target {
             s.taken = target.saturating_sub(first) * s.stride()
-            return
+            return true
         }
     }
+    false
 }
 
 /// Fills `out` with 32-bit samples from `from` on, and says where it stopped: `out.len()`, or less at the
 /// end of the file. The sound is only shifted up, so nothing is lost.
-pub fn Stream.read(mut s: Stream, mut out: [u8], from: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Stream.read(mut s: Stream, mut out: [u8], from: u64, src: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let width = s.width()
     let at = from
     while at < out.len() {
         if s.taken >= s.pcm.len() {
-            if s.next_frame()? is .None { break }
+            if s.next_frame(src)? is .None { break }
         }
         let n = std.num.min((s.pcm.len() - s.taken) / width, (out.len() - at) / 4)
         widen(s.pcm.view_of()[s.taken..s.taken + n * width], width, 32 - s.layout.bits.to_u32(), mut out[at..at + n * 4])

@@ -20,6 +20,12 @@ pub struct Cover {
 
 pub fn Cover.load(mut c: Cover, l: Library, track: u64) needs { std.sys.Fs } {
     let t = l.tracks[track]
+    if t.borrowed {
+        // There is no file, and nothing is looked for in its place.
+        c.of = .None
+        c.pixels = []
+        return
+    }
     if c.of is .Some(o) { if o.dir == t.dir && o.album == t.album { return } }
     c.of = .Some(t)
     c.pixels = []

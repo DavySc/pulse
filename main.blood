@@ -2,11 +2,13 @@
 namespace pulse
 
 const VERSION: str = "0.4.0"
-const USAGE: str = "pulse $VERSION: plays FLAC files\n\nusage: pulse [FILE or FOLDER]...\n\nWithout any, it plays what is in your Music folder. Press ? inside for the keys.\n"
+const USAGE: str = "pulse $VERSION: plays FLAC files\n\nusage: pulse [FILE or FOLDER]...\n       pulse --jam [--name NAME] [FOLDER]...\n       pulse --join CODE [--name NAME] [FOLDER]...\n\nWithout any, it plays what is in your Music folder. Press ? inside for the keys.\n--jam starts listening together, and --join takes part, on a home or private network.\n"
 /// The time between two pictures while something moves: about 30 a second.
 const FRAME_NS: u64 = 33_000_000
+/// The time between two looks at the others in a jam. It is what being in step hangs on.
+const JAM_NS: u64 = 4_000_000
 
-fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut } {
+fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut } {
     // A Windows console may hand the answers to a terminal's questions over as typed keys; ask nothing.
     let h = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
     if !h.is_tty() {
@@ -20,19 +22,26 @@ fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, terminal.HostSys, st
     let u = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
     let picture: u64 = 0
     let buf: [u8; 1024] = [0u8; 1024]
+    let (drawn, touched) = (0u64, true)
     while !a.quit {
         a.tick()
-        let playing = a.player.state is .Playing
-        a.spectrum.update(a.player.device, playing, a.place.bars)
-        draw(mut a, mut u.grid)
-        picture += 1
-        let n = u.present(picture)
-        if !h.show(mut u, n) { break }
+        let in_jam = a.jam is .Some(_)
+        // In a jam there are many rounds to one picture.
+        if touched || !in_jam || h.now() >= drawn + FRAME_NS {
+            drawn = h.now()
+            a.animate()
+            draw(mut a, mut u.grid)
+            picture += 1
+            let n = u.present(picture)
+            if !h.show(mut u, n) { break }
+        }
         // Asleep until a key when nothing moves.
-        let wake = if playing || !a.spectrum.at_rest() || a.waveform.busy() || a.fade.busy() { h.now() + FRAME_NS } else { 0u64 }
+        let moves = a.player.state is .Playing || !a.spectrum.at_rest() || a.waveform.busy() || a.fade.busy()
+        let wake = if in_jam { h.now() + JAM_NS } else if moves { h.now() + FRAME_NS } else { 0u64 }
         h.sync_input_deadline(u.esc_due)
         let got = h.read(u.wait_deadline(wake), mut buf)
         if got < 0 { break }
+        touched = got > 0
         u.keys_from_host(h)
         loop {
             match u.read_event(buf[0..got.to_u64()]) {
@@ -56,6 +65,11 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(if paths[0] == "--version" { "pulse $VERSION\n" } else { USAGE }) ?? ()
             return 0
         }
+        let wanted = take_options(mut paths)
+        let .Some(options) = wanted else {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return 1
+        }
         if paths.is_empty() {
             let home = std.sys.Env.var("USERPROFILE") ?? "."
             paths.push(std.path.join(home.replace("\\", "/"), "Music"))
@@ -67,16 +81,28 @@ pub fn main() -> u8 {
                 return 1
             } }
         }
-        if library.tracks.is_empty() {
+        if library.tracks.is_empty() && options.code.is_empty() {
             std.sys.Stdio.eprintln("pulse: no FLAC files in ${std.text.join(paths, ", ")}")
             return 1
         }
         library.sort()
+        let session = session_file(std.sys.Env.var("LOCALAPPDATA"))
+        let jam: Option<JamRoom> = if options.jam { enter_jam(options, library, session) } else { .None }
+        if options.jam {
+            if jam is .Some(j) { library = j.party.library() } else {
+                if move jam is .Some(j) { let _ = j.close() }
+                return 1
+            }
+        }
         let a = App.new(move library)
         start_update()
         a.remember_volume(volume_file(std.sys.Env.var("LOCALAPPDATA")))
-        let one = a.library.tracks.len() == 1
-        a.remember_session(session_file(std.sys.Env.var("LOCALAPPDATA")), !one)
+        let one = a.library.tracks.len() == 1 && !options.jam
+        a.remember_session(session, !one && !options.jam)
+        if move jam is .Some(j) {
+            a.player.repeat = .Off
+            a.put_jam(move j)
+        }
         // A single file was asked for by name, so it plays at once.
         if one { a.play_selected() }
         let ok = run(mut a)
@@ -85,4 +111,77 @@ pub fn main() -> u8 {
         if !ok { std.sys.Stdio.eprintln("pulse: not a terminal") }
         if ok { 0 } else { 1 }
     }
+}
+
+struct Options { jam: bool = false, code: str = "", name: str = "" }
+
+/// Takes what is about a jam out of the arguments; None if it makes no sense.
+fn take_options(mut args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if args[i] == "--jam" { o.jam = true }
+        else if args[i] == "--join" || args[i] == "--name" {
+            if next.is_empty() { return .None }
+            if args[i] == "--join" {
+                o.jam = true
+                o.code = move next
+            } else { o.name = move next }
+            i += 1
+        } else if args[i].starts_with("--") { return .None } else { rest.push(args[i].clone()) }
+        i += 1
+    }
+    args = move rest
+    .Some(o)
+}
+
+/// Says what will be shared, asks for a name, and opens the door or goes to the host.
+fn enter_jam(o: Options, library: Library, session: str) -> Option<JamRoom> needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let invite: Option<Invite> = if o.code.is_empty() { .None } else { read_invite(o.code) }
+    if !o.code.is_empty() && invite is .None {
+        std.sys.Stdio.eprintln("pulse: that is not a code of a jam. Is there a letter wrong?")
+        return .None
+    }
+    let hosting = invite is .None
+    std.sys.Stdio.write_out("Everyone in the jam will see the titles of ${songs(library.tracks.len())} of yours, and can listen to them while they are in.\nFile names and folders stay here. On a network that others use too, such as in a hotel, it can be overheard.\n") ?? ()
+    let name = o.name.trim().clone()
+    if name.is_empty() {
+        std.sys.Stdio.write_out("Your name in the jam: ") ?? ()
+        let line = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut line) ?? 0
+        name = clean(std.text.from_utf8_lossy(line)).trim().clone()
+    }
+    if name.is_empty() || name.len() > 40 {
+        std.sys.Stdio.eprintln("pulse: a name has 1 to 40 letters")
+        return .None
+    }
+    let secret = if invite is .Some(v) { v.secret.clone() } else { std.sys.Random.bytes(SECRET_LEN) ?? [] }
+    if secret.len() != SECRET_LEN { return .None }
+    let code = ""
+    if hosting {
+        let addresses = best_addresses(std.sys.Net.local_addrs() ?? [])
+        if addresses.is_empty() {
+            std.sys.Stdio.eprintln("pulse: this computer is not on a home or private network")
+            return .None
+        }
+        code = Invite { addresses, secret: secret.clone() }.show()
+    }
+    let party = Party.new(library.clone(), name, move secret, hosting)
+    if invite is .Some(v) {
+        std.sys.Stdio.write_out("Looking for the host...\n") ?? ()
+        let found = go_to(v.addresses, mut party)
+        let .Some(n) = move found else {
+            std.sys.Stdio.eprintln("pulse: the host does not answer. Are you on the same network, and did Windows let pulse through its firewall there?")
+            return .None
+        }
+        return .Some(JamRoom.new(move party, move n, "", session))
+    }
+    let door = try { Option.Some(open_door()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(n) = move door else {
+        std.sys.Stdio.eprintln("pulse: port $JAM_PORT is taken. Is there another jam on this computer?")
+        return .None
+    }
+    .Some(JamRoom.new(move party, move n, code, session))
 }

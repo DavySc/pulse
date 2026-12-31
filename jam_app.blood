@@ -1,0 +1,201 @@
+/// A jam inside the player: what the keys do in it, and what the screen shows of it.
+namespace pulse
+
+/// How long a line about what happened stays.
+const NOTICE_NS: f64 = 7_000_000_000.0
+
+pub linear struct JamRoom {
+    party: Party
+    ports: Ports
+    beat: Beat = Beat {}
+    /// Which track of the list a song is.
+    index: Map<u64, u64>
+    listed: f64 = 0.0
+    /// What was last said, and when.
+    notice: str = ""
+    noticed: f64 = 0.0
+    /// What the song that is next is waiting for.
+    status: str = ""
+    code: str = ""
+    /// Whether the code and the people are on the screen.
+    panel: bool = false
+    /// Where the player was before, to go back to.
+    session: str = ""
+}
+
+pub fn JamRoom.new(move party: Party, move ports: Ports, code: str, session: str) -> JamRoom {
+    let hosting = party.hosting
+    JamRoom { party: move party, ports: move ports, index: Map.new(), code: code.clone(), panel: hosting, session: session.clone() }
+}
+
+fn JamRoom.say(mut j: JamRoom, text: str) {
+    j.notice = text.clone()
+    j.noticed = now_ns()
+}
+
+fn now_ns() -> f64 { std.perf.now_ns().to_f64() }
+
+/// Closes everything, after what is still to be said has gone out.
+pub fn JamRoom.close(move j: JamRoom) -> Library needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    j.party.leave()
+    let until = now_ns() + 300_000_000.0
+    while now_ns() < until && j.party.lines.any({ l => !l.wire.tx.is_empty() }) { j.ports.pump(mut j.party, now_ns()) }
+    let JamRoom { party, ports, beat, .. } = move j
+    ports.close()
+    beat.close()
+    let Party { own, .. } = move party
+    own
+}
+
+/// Does what there is to do in the jam. Called every few milliseconds.
+fn App.jam_tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+    let .Some(j) = std.mem.replace(mut a.jam, .None) else { return }
+    let now = now_ns()
+    j.ports.pump(mut j.party, now)
+    j.party.step(now)
+    j.ports.pump(mut j.party, now)
+    if !j.party.notice.is_empty() {
+        j.say(j.party.notice)
+        j.party.notice = ""
+    }
+    if j.party.over { return a.end_jam(move j) }
+    j.beat.play(mut a.player, j.party, now)
+    if j.party.list_changed && now - j.listed > 500_000_000.0 {
+        a.take_list(mut j)
+        j.listed = now
+    }
+    if j.party.people.len() > 1 && j.party.shown_changed { j.panel = false }
+    a.follow(mut j, now)
+    if j.notice.is_empty() || now - j.noticed > NOTICE_NS { j.notice = "" }
+    a.put_jam(move j)
+}
+
+fn Library.jam_name(l: Library, i: Option<u64>) -> u64 { if i is .Some(k) && k < l.tracks.len() { l.tracks[k].jam } else { 0 } }
+
+/// Shows the songs of all who are here, with the same one selected as before.
+fn App.take_list(mut a: App, mut j: JamRoom) {
+    let (selected, heard, before) = (a.library.jam_name(a.selected_track()), a.library.jam_name(a.heard), a.library.jam_name(a.selected_before))
+    a.library = j.party.library()
+    j.party.list_changed = false
+    j.party.shown_changed = true
+    j.index = Map.new()
+    for i in 0..a.library.tracks.len() { j.index.insert(a.library.tracks[i].jam, i) }
+    // The places in the text have changed, so the cover cannot be compared any more.
+    a.cover.of = .None
+    a.heard = find_in(j.index, heard)
+    a.selected_before = find_in(j.index, before)
+    if !a.in_queue {
+        a.rows.clear()
+        a.narrow()
+        if find_in(j.index, selected) is .Some(k) { a.select_track(k) }
+    }
+}
+
+/// Sets the player to what the jam plays, so that the screen can show it as always.
+fn App.follow(mut a: App, mut j: JamRoom, now: f64) {
+    let shown = j.party.shown()
+    if j.party.shown_changed {
+        j.party.shown_changed = false
+        let next: Vec<u64> = []
+        for i in 1..std.num.max<u64>(shown.queue.len(), 1) { if find_in(j.index, shown.queue[i].song) is .Some(k) { next.push(k) } }
+        a.player.queue = move next
+        if a.in_queue { a.list_queue(a.selected) }
+    }
+    let track = if shown.queue.is_empty() { Option<u64>.None } else { find_in(j.index, shown.queue[0].song) }
+    a.player.segments.clear()
+    j.status = ""
+    let .Some(k) = track else {
+        a.player.state = .Stopped
+        return
+    }
+    let sample = if shown.started { j.party.position(now) } else { 0 }
+    a.player.segments.push(Segment { frame: a.player.device.done * a.player.device.frames, track: k, sample, at: 0, queued: false })
+    a.player.state = if shown.started && shown.playing { .Playing } else { .Paused }
+    if shown.started { return }
+    let song = shown.queue[0].song
+    j.status = "waiting for the others"
+    if j.party.own_track(song) is .None {
+        let i = j.party.info(song) ?? return
+        let from = j.party.name_of(j.party.infos[i].owners)
+        let part = if j.party.load_at(song) is .Some(n) && j.party.loads[n].size > 0 { j.party.loads[n].bytes.len() * 100 / j.party.loads[n].size } else { 0 }
+        if part < 100 { j.status = "getting it from $from, $part%" }
+    }
+}
+
+/// The jam is over: only the own songs are left, and the player is where it was before.
+fn App.end_jam(mut a: App, move j: JamRoom) needs { std.sys.Fs, std.sys.Net, std.os.Libc, WaveOut } {
+    let why = if j.notice.is_empty() { "the jam is over" } else { j.notice.clone() }
+    let session = j.session.clone()
+    a.library = j.close()
+    a.player.stop()
+    a.player.queue.clear()
+    a.player.order.clear()
+    a.player.arrange(a.library.tracks.len(), 1)
+    a.heard = .None
+    a.cover = Cover {}
+    a.waveform.start("")
+    a.in_queue = false
+    a.needle = ""
+    a.rows.clear()
+    a.narrow()
+    if !a.library.tracks.is_empty() { a.remember_session(session, true) }
+    a.player.trouble = why
+}
+
+/// Says to the jam what I want. Nothing happens here before the host has said so.
+fn App.press(mut a: App, e: Event) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let .Some(j) = std.mem.replace(mut a.jam, .None) else { return }
+    j.party.press(e, now_ns())
+    a.put_jam(move j)
+}
+
+fn App.put_jam(mut a: App, move j: JamRoom) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    // There is only one, which was taken out just now.
+    if std.mem.replace(mut a.jam, .Some(move j)) is .Some(old) { let _ = old.close() }
+}
+
+fn App.jam_say(mut a: App, text: str) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let .Some(j) = std.mem.replace(mut a.jam, .None) else { return }
+    j.say(text)
+    a.put_jam(move j)
+}
+
+/// Puts the selected song in the queue of all, or the songs of its album that are in the list.
+fn App.offer_selected(mut a: App, album: bool) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let track = a.selected_track() ?? return
+    let songs: Vec<u64> = []
+    if album && !a.in_queue {
+        let from = a.selected
+        while from > 0 && !is_album(a.rows[from]) { from -= 1 }
+        for i in from + 1..a.rows.len() {
+            if is_album(a.rows[i]) { break }
+            songs.push(a.library.tracks[a.rows[i].to_u64()].jam)
+        }
+    } else { songs.push(a.library.tracks[track].jam) }
+    for song in songs { a.press(.Add { who: JAM_HOST, song }) }
+}
+
+/// What a key does in a jam; false if it does what it always does.
+fn App.jam_command(mut a: App, code: u32) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
+    let (knocking, shown, ready) = if a.jam is .Some(j) { (j.party.knocking() is .Some(_), j.party.shown(), j.party.hosting || j.party.seat.place is .In) } else { return false }
+    match code {
+        'q' | '?' | '/' | 'j' | 'k' | 'g' | 'G' | '+' | '=' | '-' | '_' | 'm' | 'v' | 'c' => return false,
+        'y' | 'x' if knocking => {
+            let .Some(j) = std.mem.replace(mut a.jam, .None) else { return true }
+            j.party.answer_knock(code == 'y', now_ns())
+            a.put_jam(move j)
+        },
+        'i' => {
+            let .Some(j) = std.mem.replace(mut a.jam, .None) else { return true }
+            j.panel = !j.panel
+            a.put_jam(move j)
+        },
+        ' ' | 'n' | 'a' | 'A' if !ready => a.jam_say("you are not in yet"),
+        ' ' => a.press(.Want { who: JAM_HOST, playing: !shown.playing }),
+        'n' => if !shown.queue.is_empty() { a.press(.Skip { who: JAM_HOST, id: shown.queue[0].id }) },
+        'a' => a.offer_selected(false),
+        'A' => a.offer_selected(true),
+        _ => a.jam_say("that key does nothing in a jam"),
+    }
+    true
+}

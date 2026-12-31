@@ -21,6 +21,16 @@ pub struct Track {
     /// What ReplayGain says to multiply the sound with; 0 if it says nothing.
     track_gain: f32
     album_gain: f32
+    /// Whether the title and the album are from tags, and not from the names of the file and its folder.
+    titled: bool
+    in_album: bool
+    /// Samples per channel, and the MD5 of the sound that the file gives, or zeros.
+    total: u64
+    sound: [u64; 2]
+    /// In a jam: what the song is called there, and who has it. For someone else's song there is no file.
+    jam: u64
+    owners: u8
+    borrowed: bool
 }
 
 pub struct Library {
@@ -123,6 +133,7 @@ pub fn Library.add(mut l: Library, dir: str, file: str) needs { std.sys.Fs } {
 
 fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
     let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
+    let (titled, in_album) = (!t.title.is_empty(), !t.album.is_empty())
     if t.title.is_empty() { t.title = clean(file[0..file.len() - 5]) }
     if t.artist.is_empty() { t.artist = if t.album_artist.is_empty() { "Unknown artist" } else { t.album_artist.clone() } }
     if t.album_artist.is_empty() { t.album_artist = t.artist.clone() }
@@ -145,8 +156,55 @@ fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
         seconds
         track_gain: t.track_gain
         album_gain: t.album_gain
+        titled
+        in_album
+        total: f.total
+        sound: [std.bytes.load_u64_be(f.info, 18), std.bytes.load_u64_be(f.info, 26)]
+        jam: 0
+        owners: 0
+        borrowed: false
     }
     l.tracks.push(track)
+    l.seconds += seconds.to_u64()
+}
+
+/// The album is mostly by the same artist, and then it is the same span, which is how that is seen.
+fn Library.keep_other(mut l: Library, s: str, artist: std.ffi.TextSpan) -> std.ffi.TextSpan { if l.text.get(artist) == s { artist } else { l.text.push(s) } }
+
+/// Takes over a track from another library, for a jam.
+fn Library.copy_track(mut l: Library, from: Library, t: Track, jam: u64, owners: u8) {
+    let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
+    let n = Track {
+        dir: l.keep(from.get(t.dir), if last is .Some(p) { .Some(p.dir) } else { .None })
+        file: l.text.push(from.get(t.file))
+        title: l.text.push(from.get(t.title))
+        artist: l.keep(from.get(t.artist), if last is .Some(p) { .Some(p.artist) } else { .None })
+        album_artist: t.album_artist
+        album: l.keep(from.get(t.album), if last is .Some(p) { .Some(p.album) } else { .None })
+        jam, owners
+        ..t
+    }
+    n.album_artist = l.keep_other(from.get(t.album_artist), n.artist)
+    l.tracks.push(n)
+    l.seconds += t.seconds.to_u64()
+}
+
+/// Adds someone else's song, which has no file here.
+fn Library.borrow_track(mut l: Library, s: Info) {
+    let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
+    let seconds = (s.total / s.rate.to_u64()).to_u32()
+    let none = l.text.push("")
+    let n = Track {
+        dir: none, file: none, title: l.text.push(s.title)
+        artist: l.keep(s.artist, if last is .Some(p) { .Some(p.artist) } else { .None })
+        album_artist: none
+        album: l.keep(s.album, if last is .Some(p) { .Some(p.album) } else { .None })
+        year: s.year, disc: s.disc, number: s.number, channels: s.channels, bits: s.bits, rate: s.rate, seconds
+        track_gain: s.track_gain, album_gain: s.album_gain, titled: true, in_album: true, total: s.total, sound: s.sound
+        jam: s.name, owners: s.owners, borrowed: true
+    }
+    n.album_artist = l.keep_other(s.album_artist, n.artist)
+    l.tracks.push(n)
     l.seconds += seconds.to_u64()
 }
 
