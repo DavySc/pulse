@@ -1,7 +1,8 @@
 # Listening together: the design of a jam
 
-Third draft, 31 December 2026, against pulse 0.4.0. Nothing here is built. **Assumption** marks what was not measured
-or looked up; section 10 lists what to find out first.
+Fourth draft, 31 December 2026, against pulse 0.4.0. The player has none of this yet. **Measured** marks what a first
+trial on Windows showed, with imitated sound cards (section 4.5). **Assumption** marks what was not measured or looked
+up; section 10 lists what to find out.
 
 The first draft let everybody play only their own files. That changed with this wish:
 
@@ -134,8 +135,8 @@ off in a jam; when the queue is empty, the album of the last song goes on, if it
 | Loudspeakers in one room | an echo; well before that, a hollow sound | under about 30 ms for no echo, near 1 ms to sound like one |
 
 A second sound within some tens of milliseconds
-[melts into the first](https://en.wikipedia.org/wiki/Precedence_effect), but still colours it. pulse knows its
-position to 20 ms, and it cannot see what comes after Windows: Bluetooth headphones were measured at
+[melts into the first](https://en.wikipedia.org/wiki/Precedence_effect), but still colours it. pulse sees
+its position only in steps of 20 ms, and it cannot see what comes after Windows: Bluetooth headphones were measured at
 [113 to 241 ms](https://www.rtings.com/headphones/learn/research/latency) of extra delay.
 
 **Recommendation: aim for 100 ms, expect better, and promise nothing for several loudspeakers in one room.** Give each
@@ -302,13 +303,18 @@ A guest works out the difference between its clock and the host's. It notes when
     difference = ((t2 - t1) + (t3 - t4)) / 2
     round trip = (t4 - t1) - (t3 - t2)
 
-The difference is off by at most half the round trip, so short round trips are the good measurements. A guest sends 8
-pings on joining, then one every 5 seconds, and goes by the shortest round trip of the last minute. Sending songs
+The difference is off by at most half the round trip, so short round trips are the good measurements. A guest sends 20
+pings on joining, then one every second, and goes by the shortest round trip of the last 16. Sending songs
 makes round trips longer, because routers let packets queue. That is one more reason to go by the shortest, and never
 to fill the line completely (section 5.3).
 
-Both sides use a clock that only runs forward, not the time of day, which can jump. pulse already uses
-`std.perf.now_ns`; whether that is such a clock on Windows must be checked. After a laptop has slept, compare anew.
+**What cannot be seen.** If the way there is slower than the way back, half the difference stays as an error, and
+nothing in the measurements gives it away. **Measured:** with 10 ms there and 50 ms back the two were 20 to 22 ms
+apart, as the formula says. That is well within the aim of 100 ms.
+
+Both sides use a clock that only runs forward, not the time of day, which can jump. `std.perf.now_ns` is one: on Windows
+it is `QueryPerformanceCounter`, according to the trial session, which read Blood's source. After a laptop has slept,
+compare anew.
 
 ### 4.2 Starting at the same moment
 
@@ -329,31 +335,85 @@ older measurements. At 100 millionths that is 6 ms a minute. Two cards off in op
 after about 8 minutes, so drift has to be corrected, also in a first version.
 
 **Measuring.** pulse counts blocks that have been played (`Device.poll`), so what it reads is 0 to 20 ms behind the
-truth. The smallest lag over some seconds is close to the moment a block ended. Compare the position heard with the
-position the state says, less this listener's own delay, over about 10 seconds. Later, `waveOutGetPosition` can give
-the position [in samples](https://learn.microsoft.com/en-us/windows/win32/api/mmeapi/nf-mmeapi-waveoutgetposition);
-Microsoft states no accuracy for it.
+truth. The end of a block is always noticed too late and never too early. So of the last 50 blocks, about a second, the
+one noticed soonest tells best when the card began. From that follows when each *coming* block will be heard. Later,
+`waveOutGetPosition` can give the position
+[in samples](https://learn.microsoft.com/en-us/windows/win32/api/mmeapi/nf-mmeapi-waveoutgetposition); Microsoft states
+no accuracy for it.
 
-| Error | What to do |
+**Correcting.** When a block is *written*, compare the sample it begins with to the one that is due when it will be
+heard. That way the 0.4 s of sound that is already waiting does not matter, and no error is corrected twice. Smooth the
+result over about 20 blocks.
+
+| Smoothed error | What to do |
 |---|---|
-| under 15 ms | nothing: that is within what can be measured |
-| 15 to 100 ms | play slightly faster or slower, by leaving out or doubling single samples, at most 1 in 2,000 |
+| under 0.5 ms | nothing |
+| up to 100 ms | leave out or double one sample in each block of 20 ms, so 1 in 882 at 44,100 Hz |
 | more | jump, with a very short fade |
 
-[Snapcast](https://github.com/badaix/snapcast) corrects with single samples too. At 1 in 2,000 the pitch changes by
-less than a hundredth of a semitone, and 50 ms is made good in 100 seconds. It belongs in `Player.fill`, and the
-position has to count it. A correction takes up to 0.4 s to be heard, because the ring is already filled; the
-controller must allow for that. This breaks the README's promise that songs play exactly as they are in the file, but
-only in a jam, and the README must say so.
+**Measured:** this held two cards that were 500 millionths apart, five times what is common, within 2 to 3 ms. Without
+it they were 21.5 ms apart after 45 seconds. An earlier draft allowed 1 in 2,000 samples. That is 500 millionths, and
+could only just keep up with such a pair, never catch up.
+
+One sample in 882 changes the pitch by a fiftieth of a semitone, and makes 50 ms good in 45 seconds.
+[Snapcast](https://github.com/badaix/snapcast) corrects with single samples too. Whether one can hear it was not
+tried. The limit of 0.5 ms may be too tight for a real card, whose blocks may end less evenly. It belongs in
+`Player.fill`, and the position has to count it. This breaks the README's promise that songs play exactly as they are in
+the file, but only in a jam, and the README must say so.
 
 ### 4.4 Without a stutter
 
-- Networking runs on a thread of its own, which notes the time the moment a message arrives. The main loop, which fills
-  the ring, never waits for it. Blood's guide describes threads, and channels with `try_recv`.
-- Sending files is reading files: that is the network thread's work too, never the main loop's.
-- While nothing moves, the main loop now sleeps until a key is pressed. In a jam it must wake about 10 times a second.
-  `WSAPoll` [watches sockets only](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll),
-  so it cannot wait for the keyboard and the network together.
+**One loop, no threads, at first.** The earlier draft gave networking a thread of its own. The trial did without:
+sockets that never wait, looked at in the same loop that fills the ring. **Measured:** no gap in the sound, also while
+a song came in at 5 Mbit/s. That is simpler, so start there, with these conditions:
+
+- **In a jam the loop wakes about every 4 ms,** not every 33 ms as now, because it notes when messages arrive. The
+  picture is still drawn 30 times a second at most. **Measured:** at 33 ms the two were up to 17 ms apart instead of
+  up to 3. Even that is within the aim, so a busy moment does no harm. Outside a jam nothing changes.
+- **The console must allow it.** pulse waits for a key with a deadline (`main.blood`). Whether that wakes up after 4
+  ms on Windows was not tried: the trial had no keyboard and no picture. `WSAPoll` [watches sockets
+  only](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll), so one wait for both is not
+  possible.
+- **Nothing in the loop may take long.** The trial read the whole file before it began. pulse has to read a song in
+  small pieces while sending it, and a slow disk or a network drive could hold up the loop.
+
+If one of the last two fails, networking and reading move to a thread after all, which then notes the time of arrival.
+
+**Never hand over more than a small piece.** **Measured:** on Windows a single `send` that does not wait took a whole
+song of 7 MB at once. From then on a skip cannot stop it, a pause on the same line waits behind it, and "sent" says
+nothing about what has arrived. So the limit has to be in pulse: the listener asks for each piece, and only then is it
+handed over (section 5.3).
+
+### 4.5 What the trial did and did not show
+
+The [trial](https://github.com/DavySc/pulse/tree/fb5f21c) is a separate small program on the branch
+`claude/eager-pascal-qe1nsg`, not part of the player. Another session wrote it and
+[ran it](https://github.com/DavySc/pulse/actions/runs/52947879535) on 31 December 2026. I read its code and took the
+numbers from its log.
+
+Two processes on one Windows machine of GitHub talked over two TCP connections. A small program between them added
+delay and limited the speed. A made-up song of 60 seconds, 0.96 Mbit/s, went from one to the other while both played
+for 45 seconds. The sound cards were *imitated*: whole blocks of 20 ms, a ring of 20, and 500 millionths apart. The
+clocks differed by 60 millionths and 5,000 seconds.
+
+| The line | Apart: 95% of the time within | Most |
+|---|---|---|
+| nothing between | 3.1 ms | 3.4 ms |
+| like a home network: 2 ms each way, up to 4 ms more at random, 50 Mbit/s | 1.9 ms | 2.3 ms |
+| like two homes: 25 ms each way, up to 15 ms more, 5 Mbit/s | 2.2 ms | 2.6 ms |
+| the same, 10 ms there and 50 ms back | 21.3 ms | 21.9 ms |
+| like two homes, with a loop that sleeps 33 ms | 15.5 ms | 16.7 ms |
+| like a home network, without correcting | 20.5 ms, and growing | 21.5 ms |
+
+In all six the song arrived undamaged, and the sound had no gaps. It was one run of each.
+
+**Shown:** Blood's networking works on Windows for this; the way of comparing clocks, starting together and correcting
+works, against cards and clocks that are wrong by a known amount.
+
+**Not shown:** real sound cards and the timing of `winmm`; two real computers; Wi-Fi, Tailscale and Windows Firewall;
+whether correcting can be heard; skipping, pausing and joining late; more than one guest; the code, the proof and
+hostile input. It only talks to its own computer. The loudest unknown is the first: all numbers above are about
+*arithmetic* that is right, not yet about what comes out of a loudspeaker.
 
 ## 5. The shared library and the songs
 
@@ -393,16 +453,20 @@ someone else. The waveform is computed at the listener.
 
 pulse reads songs from files now, and this needs work in three places:
 
-- `Stream` opens a path and reads with `Fs.read_at`. It must also be able to read from memory.
-- `Stream` takes missing bytes for the end of the song. It must learn "not here *yet*", or a slow line would make the
-  player go on to the next song.
+- `Stream` opens a path and reads with `Fs.read_at`. It must also be able to read from memory. In the trial it did so
+  unchanged, because the guest ran with Blood's `MemFs`, files that exist only in memory. That also makes it
+  impossible to write a borrowed song to disk by accident. But pulse needs its own real files at the same time, so how
+  to have both next to each other is to be worked out.
+- `Stream` takes missing bytes for the end of the song. (In the trial it never ran dry, so this did not show.) It must
+  learn "not here *yet*", or a slow line would make the player go on to the next song.
 - `Library.path` is used for playing, the waveform and the session. A borrowed song has no path.
 
 ### 5.3 Sending ahead
 
 The listener asks for pieces with `want`, so it is never sent more than it can take. The order is: the song that
-plays, then the next, then the one after. At most two pieces of 64 KB are on their way to each guest, which keeps the
-line free enough for messages. The host asks the owner in the same way, and passes pieces on as they come in.
+plays, then the next, then the one after. At most two pieces of 64 KB are on their way to each guest. That keeps the
+line free enough for messages, and it is the only thing that lets a skip stop a song (section 4.4). The host asks the
+owner in the same way, and passes pieces on as they come in.
 
 - **As planned.** At 10 Mbit/s, the next song is there well before it is needed. Songs follow each other without a gap,
   as they do now.
@@ -668,8 +732,11 @@ Friends too can have a version with a fault, or a broken file.
 **Step 0: find out.** Four things can stop this, so they come before any building:
 
 1. The question of section 7, put to someone who knows.
-2. Does Blood's networking work on Windows, with threads, at 10 Mbit/s and more, without a stutter in the music?
-3. Two computers and one song: how far apart are they after a start at an agreed time, and after 30 minutes?
+2. ~~Does Blood's networking work on Windows without a stutter in the music?~~ Yes, in a first trial (section 4.5). Left
+   to try: inside pulse itself, with its keyboard and picture.
+3. Two real computers with real sound cards and one song: how far apart are they after a start at an agreed time, and
+   after 30 minutes? Record both with one microphone. Listen for the corrections too. The arithmetic for this is now
+   shown to work with imitated cards.
 4. Two Tailscale accounts: does the setup of section 8.4 let pulse's port through and nothing else? Can a host's
    computer without administrator rights let guests in through Windows Firewall?
 
@@ -701,13 +768,17 @@ first).
 
 ## 10. To find out first
 
-The Blood toolchain was not installed while writing this, so nothing here was compiled. What is said about Blood
-comes from its published documentation for 0.0.26, in which Windows is called experimental.
+I did not compile anything for this document. What is said about Blood comes from its published documentation for
+0.0.26, in which Windows is called experimental, and from the trial of section 4.5.
 
-1. Do listening, connecting and threads work on **Windows** in 0.0.26, and how fast? I found no test results for
-   networking there. If not, Winsock can be called as `winmm` is now.
-2. Can small messages be sent at once (`TCP_NODELAY`)? Otherwise they may wait.
-3. Is `std.perf.now_ns` a clock that only runs forward?
+**Answered since:** listening and connecting work on Windows without waiting; small messages are sent at once,
+since Blood sets `TCP_NODELAY` by itself (read in its source by the trial session); `std.perf.now_ns` only runs forward.
+
+**Still open:**
+
+1. Does waiting for a key with a deadline of 4 ms really take 4 ms in a Windows console?
+2. Does reading a song from disk in small pieces ever hold up the loop?
+3. Can real files and `MemFs` be used next to each other in one program?
 4. How often does Windows really report a finished block, and how evenly?
 5. What does Windows Firewall ask of a host without administrator rights?
    [Older Microsoft documentation](https://technet.microsoft.com/library/cc766312.aspx) says that an exception takes an
