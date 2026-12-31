@@ -1,0 +1,10 @@
+/// The start of the trial in `tls_trial.blood`.
+namespace pulse.tls_trial
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pulse.Schannel, pulse.WaveOut } {
+        let a = std.os.args()
+        for i in 0..a.len() / 2 { std.sys.Stdio.write_out("${a[i * 2]}: ${pulse.tls_fetch(a[i * 2], a[i * 2 + 1])}\n") ?? () }
+        0
+    }
+}

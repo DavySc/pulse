@@ -4,8 +4,9 @@ Package {
     version: "0.5.0"
     entry: "pulse.main"
     ffi: Ffi {
-        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory", "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "WaitForSingleObject"]
-        windows: Link { libs: ["winmm", "libvcruntime"] }
+        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory", "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "WaitForSingleObject",
+            "AcquireCredentialsHandleW", "InitializeSecurityContextW", "EncryptMessage", "DecryptMessage", "QueryContextAttributesW", "FreeContextBuffer", "DeleteSecurityContext", "FreeCredentialsHandle"]
+        windows: Link { libs: ["winmm", "secur32", "libvcruntime"] }
     }
     deps: [
         Dep { name: "flac", source: .Blood }

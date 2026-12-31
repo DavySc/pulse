@@ -1,0 +1,45 @@
+/// A trial of `jam_tls.blood`, not part of the player: fetches a page in a loop like that of a jam.
+namespace pulse
+
+pub fn tls_fetch(host: str, path: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Schannel, WaveOut } {
+    let found = try { std.sys.Dns.resolve(host)? } catch { _ => return "no address" }
+    let ip: Option<std.sys.Ipv4Addr> = .None
+    for a in found { if ip is .None { ip = try { Option.Some(std.sys.Ipv4Addr.parse(a)?) } catch { _ => .None } } }
+    let to = ip ?? return "no address"
+    let dialled = try { Option.Some(std.sys.Net.connect(std.sys.SocketAddr.v4(to, 443), .Some(std.os.Timespec { sec: 10, nsec: 0 }))?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = move dialled else { return "no connection" }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? return "no connection"
+    let made = Tls.to(host)
+    let .Some(t) = move made else { return "Windows cannot" }
+    defer t.close()
+    let (raw_in, raw_out, out, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    out.push_str("GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: trial\r\nConnection: close\r\n\r\n")
+    let begun = std.perf.now_ns()
+    let (total, slowest_shake, slowest, open_at) = (0u64, 0u64, 0u64, 0u64)
+    let first = ""
+    let over = false
+    while !over && !(t.step is .Ended) && std.perf.now_ns() - begun < 40_000_000_000 {
+        for _ in 0..4 {
+            let n = try { Option.Some(std.sys.Net.recv_upto(fd, mut raw_in, 65_536)?) } catch { e => { if !(e.kind is .WouldBlock) { over = true }; .None } }
+            if n is .Some(k) { if k == 0 { over = true } } else { break }
+        }
+        let was = t.step
+        let at = std.perf.now_ns()
+        t.go(mut raw_in, mut raw_out, mut out, mut got)
+        let took = std.perf.now_ns() - at
+        if was is .Shaking { slowest_shake = std.num.max(slowest_shake, took) } else { slowest = std.num.max(slowest, took) }
+        if t.step is .Open && open_at == 0 { open_at = std.perf.now_ns() - begun }
+        while !raw_out.is_empty() {
+            let n = try { std.sys.Net.send_from(fd, raw_out, 0)? } catch { _ => 0u64 }
+            if n == 0 { break }
+            raw_out.consume(n)
+        }
+        if first.is_empty() && got.len() > 12 { first = std.text.from_utf8_lossy(got.view_range(0, 12)) }
+        total += got.len()
+        got.clear()
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    if open_at == 0 { return "refused: ${t.error}" }
+    "$first bytes $total seconds ${(std.perf.now_ns() - begun) / 1_000_000}ms open ${open_at / 1_000_000}ms slowest step ${slowest / 1000}us, shaking ${slowest_shake / 1000}us"
+}

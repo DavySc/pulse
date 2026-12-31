@@ -1,0 +1,221 @@
+/// Encryption for a jam over the internet, by Windows itself (Schannel): nothing of it is made here. It checks the
+/// certificate of the other side against the name, as a browser does. It only turns bytes into other bytes, so it
+/// never waits for the network.
+namespace pulse
+
+extern service Schannel {
+    fn acquire(who: u64, @ptr package: [u16], use_for: u32, logon: u64, cred: u64, get_key: u64, key_arg: u64, handle: u64, expiry: u64) -> i32 = "AcquireCredentialsHandleW"
+    fn shake(cred: u64, context: u64, @ptr target: [u16], want: u32, zero: u32, rep: u32, input: u64, zero2: u32, made: u64, output: u64, mut got: u32, expiry: u64) -> i32 = "InitializeSecurityContextW"
+    fn encrypt(context: u64, quality: u32, message: u64, number: u32) -> i32 = "EncryptMessage"
+    fn decrypt(context: u64, message: u64, number: u32, quality: u64) -> i32 = "DecryptMessage"
+    fn query(context: u64, what: u32, out: u64) -> i32 = "QueryContextAttributesW"
+    fn free_buffer(at: u64) -> i32 = "FreeContextBuffer"
+    fn end_context(context: u64) -> i32 = "DeleteSecurityContext"
+    fn end_cred(cred: u64) -> i32 = "FreeCredentialsHandle"
+}
+
+/// Where things are in the memory that Windows is given: it must never move.
+const TLS_CRED: u64 = 0
+const TLS_CONTEXT: u64 = 16
+const TLS_EXPIRY: u64 = 32
+const TLS_SIZES: u64 = 48
+const TLS_IN: u64 = 80
+const TLS_OUT: u64 = 96
+const TLS_IN_PARTS: u64 = 128
+const TLS_OUT_PARTS: u64 = 192
+const TLS_SETTINGS: u64 = 256
+const TLS_DATA: u64 = 1024
+const TLS_DATA_MAX: u64 = 65_536
+const TLS_MEMORY: u64 = 131_072
+
+/// Kinds of parts: data, a message of the handshake, what is left over, and the ends of an encrypted record.
+const PART_EMPTY: u32 = 0
+const PART_DATA: u32 = 1
+const PART_TOKEN: u32 = 2
+const PART_EXTRA: u32 = 5
+const PART_TRAILER: u32 = 6
+const PART_HEADER: u32 = 7
+
+/// Keep the order, no repeats, encrypted, Windows makes the buffers, tell what is wrong, a stream.
+const TLS_WANT: u32 = 0xc11c
+const TLS_MORE: u32 = 0x0009_0312
+const TLS_ENDED: u32 = 0x0009_0317
+const TLS_INCOMPLETE: u32 = 0x8009_0318
+
+@derive(Copy, Eq, Show)
+pub enum TlsStep { Shaking, Open, Ended }
+
+pub linear struct Tls {
+    memory: u64
+    target: Vec<u16>
+    step: TlsStep = .Shaking
+    begun: bool = false
+    has_context: bool = false
+    /// What a record has around its data, and how much fits in one.
+    header: u64 = 0
+    trailer: u64 = 0
+    most: u64 = 0
+    /// What Windows said when it went wrong.
+    error: u32 = 0
+}
+
+pub fn Tls.close(move t: Tls) needs { Schannel, WaveOut } {
+    let Tls { memory, has_context, .. } = move t
+    if memory == 0 { return }
+    if has_context { let _ = Schannel.end_context(memory + TLS_CONTEXT) }
+    let _ = Schannel.end_cred(memory + TLS_CRED)
+    let _ = WaveOut.free(memory, 0, 0x8000)
+}
+
+/// Ready to talk to the computer of this name; None if Windows cannot.
+pub fn Tls.to(name: str) -> Option<Tls> needs { Schannel, WaveOut } {
+    let memory = WaveOut.alloc(0, TLS_MEMORY, 0x3000, 4)
+    if memory == 0 { return .None }
+    // SCHANNEL_CRED: TLS 1.2, strong ciphers only, no certificate of our own, and Windows checks that of the other.
+    let d: Vec<u8> = Vec.filled(80, 0u8)
+    std.bytes.store_u32_le_slice(mut d, 0, 4)
+    std.bytes.store_u32_le_slice(mut d, 56, 0x800)
+    std.bytes.store_u32_le_slice(mut d, 72, 0x40_0030)
+    WaveOut.put(memory + TLS_SETTINGS, d, d.len())
+    let package = wide_text("Microsoft Unified Security Protocol Provider")
+    if Schannel.acquire(0, package, 2, 0, memory + TLS_SETTINGS, 0, 0, memory + TLS_CRED, memory + TLS_EXPIRY) != 0 {
+        let _ = WaveOut.free(memory, 0, 0x8000)
+        return .None
+    }
+    .Some(Tls { memory, target: wide_text(name) })
+}
+
+fn wide_text(s: str) -> Vec<u16> {
+    let out: Vec<u16> = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// Writes down a list of parts, (length, kind, address), for Windows.
+fn set_parts(at: u64, list: u64, parts: [(u64, u32, u64)]) needs { WaveOut } {
+    let d: Vec<u8> = []
+    for (len, kind, place) in parts {
+        d.push_u32_le(len.to_u32())
+        d.push_u32_le(kind)
+        d.push_u64_le(place)
+    }
+    WaveOut.put(list, d, d.len())
+    let h: Vec<u8> = []
+    h.push_u32_le(0)
+    h.push_u32_le(parts.len().to_u32())
+    h.push_u64_le(list)
+    WaveOut.put(at, h, h.len())
+}
+
+fn get_parts(list: u64, n: u64) -> Vec<(u64, u32, u64)> needs { WaveOut } {
+    let d: Vec<u8> = Vec.filled(n * 16, 0u8)
+    let len = d.len()
+    WaveOut.take(mut d, list, len)
+    [(std.bytes.load_u32_le(d, i * 16).to_u64(), std.bytes.load_u32_le(d, i * 16 + 4), std.bytes.load_u64_le(d, i * 16 + 8)) for i in 0..n]
+}
+
+/// Goes on: `raw_in` is what came from the network and `raw_out` what goes there, both encrypted; `out` is to be
+/// sent, and `got` is what the other side said.
+pub fn Tls.go(mut t: Tls, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.Bytes, mut out: std.bytes.Bytes, mut got: std.bytes.Bytes) needs { Schannel, WaveOut } {
+    while t.step is .Shaking {
+        if t.begun && raw_in.is_empty() { return }
+        if !t.shake(mut raw_in, mut raw_out) { return }
+    }
+    if !(t.step is .Open) { return }
+    while !raw_in.is_empty() { if !t.open_record(mut raw_in, mut got) { break } }
+    while !out.is_empty() && t.step is .Open { t.seal_record(mut out, mut raw_out) }
+}
+
+fn Tls.fail(mut t: Tls, code: i32) {
+    t.error = code.to_u32()
+    t.step = .Ended
+}
+
+/// One step of getting to know each other. False if more has to come in first.
+fn Tls.shake(mut t: Tls, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.Bytes) -> bool needs { Schannel, WaveOut } {
+    let n = std.num.min(raw_in.len(), TLS_DATA_MAX)
+    let data = t.memory + TLS_DATA
+    if n > 0 { WaveOut.put(data, raw_in.view_range(0, n), n) }
+    set_parts(t.memory + TLS_IN, t.memory + TLS_IN_PARTS, [(n, PART_TOKEN, data), (0, PART_EMPTY, 0)])
+    set_parts(t.memory + TLS_OUT, t.memory + TLS_OUT_PARTS, [(0, PART_TOKEN, 0)])
+    let flags: u32 = 0
+    let code = Schannel.shake(t.memory + TLS_CRED, if t.has_context { t.memory + TLS_CONTEXT } else { 0 }, t.target, TLS_WANT, 0, 0,
+        if t.begun { t.memory + TLS_IN } else { 0 }, 0, t.memory + TLS_CONTEXT, t.memory + TLS_OUT, mut flags, t.memory + TLS_EXPIRY)
+    if code.to_u32() == TLS_INCOMPLETE {
+        if n == TLS_DATA_MAX { t.fail(code) }
+        return false
+    }
+    t.begun = true
+    let (len, _, place) = get_parts(t.memory + TLS_OUT_PARTS, 1)[0]
+    if place != 0 {
+        let d: Vec<u8> = Vec.filled(len, 0u8)
+        WaveOut.take(mut d, place, len)
+        raw_out.push_bytes(d)
+        let _ = Schannel.free_buffer(place)
+    }
+    if code != 0 && code.to_u32() != TLS_MORE {
+        t.fail(code)
+        return false
+    }
+    t.has_context = true
+    // What was not used belongs to what comes after.
+    let left: u64 = 0
+    if n > 0 { for (size, kind, _) in get_parts(t.memory + TLS_IN_PARTS, 2) { if kind == PART_EXTRA { left = size } } }
+    raw_in.consume(n - left)
+    if code == 0 {
+        let sizes: Vec<u8> = Vec.filled(20, 0u8)
+        if Schannel.query(t.memory + TLS_CONTEXT, 4, t.memory + TLS_SIZES) != 0 {
+            t.fail(-1)
+            return false
+        }
+        WaveOut.take(mut sizes, t.memory + TLS_SIZES, 20)
+        t.header = std.bytes.load_u32_le(sizes, 0).to_u64()
+        t.trailer = std.bytes.load_u32_le(sizes, 4).to_u64()
+        t.most = std.num.min(std.bytes.load_u32_le(sizes, 8).to_u64(), 16_384)
+        t.step = .Open
+    }
+    true
+}
+
+/// Opens one record. False if it is not whole yet.
+fn Tls.open_record(mut t: Tls, mut raw_in: std.bytes.Bytes, mut got: std.bytes.Bytes) -> bool needs { Schannel, WaveOut } {
+    let n = std.num.min(raw_in.len(), TLS_DATA_MAX)
+    let data = t.memory + TLS_DATA
+    WaveOut.put(data, raw_in.view_range(0, n), n)
+    set_parts(t.memory + TLS_IN, t.memory + TLS_IN_PARTS, [(n, PART_DATA, data), (0, PART_EMPTY, 0), (0, PART_EMPTY, 0), (0, PART_EMPTY, 0)])
+    let code = Schannel.decrypt(t.memory + TLS_CONTEXT, t.memory + TLS_IN, 0, 0)
+    if code.to_u32() == TLS_INCOMPLETE { return false }
+    if code.to_u32() == TLS_ENDED {
+        t.step = .Ended
+        return false
+    }
+    if code != 0 {
+        t.fail(code)
+        return false
+    }
+    let left: u64 = 0
+    for (size, kind, place) in get_parts(t.memory + TLS_IN_PARTS, 4) {
+        if kind == PART_DATA && size > 0 {
+            let d: Vec<u8> = Vec.filled(size, 0u8)
+            WaveOut.take(mut d, place, size)
+            got.push_bytes(d)
+        } else if kind == PART_EXTRA { left = size }
+    }
+    raw_in.consume(n - left)
+    true
+}
+
+fn Tls.seal_record(mut t: Tls, mut out: std.bytes.Bytes, mut raw_out: std.bytes.Bytes) needs { Schannel, WaveOut } {
+    let n = std.num.min(out.len(), t.most)
+    let data = t.memory + TLS_DATA
+    WaveOut.put(data + t.header, out.view_range(0, n), n)
+    out.consume(n)
+    set_parts(t.memory + TLS_IN, t.memory + TLS_IN_PARTS, [(t.header, PART_HEADER, data), (n, PART_DATA, data + t.header), (t.trailer, PART_TRAILER, data + t.header + n), (0, PART_EMPTY, 0)])
+    let code = Schannel.encrypt(t.memory + TLS_CONTEXT, 0, t.memory + TLS_IN, 0)
+    if code != 0 { return t.fail(code) }
+    let len: u64 = 0
+    for (size, kind, _) in get_parts(t.memory + TLS_IN_PARTS, 4) { if kind != PART_EMPTY { len += size } }
+    let d: Vec<u8> = Vec.filled(len, 0u8)
+    WaveOut.take(mut d, data, len)
+    raw_out.push_bytes(d)
+}

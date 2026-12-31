@@ -1,0 +1,32 @@
+# Tries whether Windows' own encryption can be used for a jam over the internet. It publishes nothing.
+name: tls trial
+on:
+  push:
+    branches: [claude/eager-pascal-qe1nsg]
+permissions:
+  contents: read
+jobs:
+  tls-trial:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Find the Windows SDK
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -Arch amd64 -HostArch amd64 | Out-Null
+          foreach ($v in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+              "$v=$([Environment]::GetEnvironmentVariable($v))" >> $env:GITHUB_ENV
+          }
+      - name: Install Blood
+        run: |
+          # By commit and by hash, so that what builds a release does not change unseen.
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\blood.ps1
+          & $env:RUNNER_TEMP\blood.ps1 -Version 0.0.26 -ExpectedSha256 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - run: blood build pulse.tls_trial.main -o tls.exe
+      - run: |
+          .\tls.exe example.com / github.com / speed.cloudflare.com "/__down?bytes=20000000"
+          .\tls.exe expired.badssl.com / wrong.host.badssl.com / self-signed.badssl.com / untrusted-root.badssl.com /
