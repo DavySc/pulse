@@ -1,0 +1,63 @@
+# Builds and tests on Windows. In `main`, a version that has no release yet is then published, which is where
+# `update.ps1` finds it.
+name: build
+on: push
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the Windows SDK
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -Arch amd64 -HostArch amd64 | Out-Null
+          foreach ($v in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+              "$v=$([Environment]::GetEnvironmentVariable($v))" >> $env:GITHUB_ENV
+          }
+      - name: Install Blood
+        run: |
+          # By commit and by hash, so that what builds a release does not change unseen.
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\blood.ps1
+          & $env:RUNNER_TEMP\blood.ps1 -Version 0.0.26 -ExpectedSha256 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood test
+      - run: .\dist.ps1
+      - name: Install, update and remove
+        shell: powershell
+        run: .\update_tests.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+      - name: Publish a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(ls pulse-*.zip | cut -d- -f2)
+          if [ -n "$(gh release list --limit 1000 --json tagName --jq ".[] | select(.tagName == \"v$version\") | .tagName")" ]; then
+              echo "v$version is already out."
+          else
+              gh release create "v$version" pulse-*.zip SHA256SUMS.txt --target "$GITHUB_SHA" --title "pulse $version" --generate-notes
+          fi

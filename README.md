@@ -9,8 +9,12 @@ A FLAC player for the terminal, written in Blood. For 64-bit Windows 10 and 11: 
 3. Start pulse from the Start menu, or open a new terminal and type `pulse`.
 
 It needs no administrator and nothing else installed. It goes to `%LOCALAPPDATA%\Programs\pulse`; run
-`uninstall.cmd` there to remove it. To update, install the newer zip over it. `pulse.exe` also works alone,
+`uninstall.cmd` there to remove it. `pulse.exe` also works alone,
 from anywhere. The volume is remembered in `%LOCALAPPDATA%\pulse\volume.txt`, which uninstalling removes too.
+
+An installed pulse updates itself: when it starts it looks for a newer release, at most once a day, and the new
+version is there the next time it starts. `%LOCALAPPDATA%\pulse\update.txt` says how the last look went. To stop
+this, set the environment variable `PULSE_NO_UPDATE` to 1. A `pulse.exe` on its own does not update.
 
 ```sh
 pulse                          # your Music folder
@@ -42,6 +46,9 @@ a cover only 64 by 64 pixels are kept (`cover.blood`), and of the waveform 256 n
 `blood build pulse.main -o pulse.exe` makes the program for the processor it is built on. `dist.ps1` makes the
 zip, with a program that also starts on older ones.
 
+To release, raise the version in `package.blood` and `main.blood` and get that into `main`. GitHub then builds,
+tests and publishes it (`.github/workflows/build.yml`), and installed copies pick it up.
+
 ## The files
 
 - `stream.blood`: finds frames, decodes, seeks to an exact sample, skips damage
@@ -50,4 +57,5 @@ zip, with a program that also starts on older ones.
 - `player.blood`: the queue, and songs that follow each other without a gap
 - `cover.blood`, `waveform.blood`: the picture, and the shape of the song in the seek bar
 - `settings.blood`: the volume, from one session to the next
+- `updates.blood`, `update.ps1`: newer versions
 - `spectrum.blood`, `app.blood`, `view.blood`, `main.blood`: the bars, the keys, the looks, the start
