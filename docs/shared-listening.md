@@ -1,9 +1,9 @@
 # Listening together: the design of a jam
 
-Sixth draft, 31 December 2026. A first version for the home network is built on the branch
-`claude/eager-pascal-qe1nsg`, and not in a release; section 9.1 says where it differs from what is written here.
-**Measured** marks what a first trial on Windows showed, with imitated sound cards (section 4.5). **Assumption** marks
-what was not measured or looked up; section 10 lists what to find out.
+Seventh draft, 31 December 2026. A first version, for the home network and over a server of one's own, is built on the
+branch `claude/eager-pascal-qe1nsg`, and not in a release; section 9.1 says where it differs from what is written
+here. **Measured** marks what a first trial on Windows showed, with imitated sound cards (section 4.5). **Assumption**
+marks what was not measured or looked up; section 10 lists what to find out.
 
 The first draft let everybody play only their own files. That changed with this wish:
 
@@ -15,8 +15,8 @@ The first draft let everybody play only their own files. That changed with this 
 lack is sent to you while it is needed, stays in memory, and is gone when you leave. One pulse, the host, keeps the
 order of things and passes the songs on. It works at home, and between homes over a private network such as Tailscale,
 which friends install themselves and which also encrypts. The newest wish is to go through a server of one's own
-instead, so that a jam also works on a work laptop (sections 2.3 and 3.10). That is designed here, and not decided or
-built.
+instead, so that a jam also works on a work laptop (sections 2.3 and 3.10). That is built too, on the same branch, and
+not yet tried on a real server or a work laptop.
 
 **Only music that pulse can see can be reached** (section 8.3). pulse can promise that for itself, but not for the
 private network: Tailscale's standard rules let a friend knock on *every* door of a shared computer. The host has to
@@ -106,7 +106,7 @@ to it, as to any website, and a small program there, the relay, ties the connect
 | Friends need | an app and an account | only pulse and a code |
 | On a work laptop | often not allowed: it needs an app that changes the network | only an ordinary web connection; the company can still block it |
 | What others on the network can reach | every port, until the host sets a rule (section 8.4) | nothing: nobody's computer accepts connections |
-| Has to be made | nothing; the home version works over it as it is, as far as known | the relay, the web connection, encryption from end to end |
+| Has to be made | nothing; the home version works over it as it is, as far as known | nothing any more; it has to be set up on the server |
 | Someone has to | set one rule, once | keep a server up and up to date |
 | Traffic on the server | none | all music, twice: about 2.7 GB an hour for four people |
 | Upload of the host | three times the song for three listeners | the same |
@@ -115,10 +115,11 @@ to it, as to any website, and a small program there, the relay, ties the connect
 The traffic is 1 Mbit/s of FLAC for each of three listeners, in and out again. The relay cannot send one copy to all,
 because each guest has a line of their own that only the guest and the host can read (section 3.10).
 
-**Recommendation: build the relay as the way between homes, and keep the private network as the one that already
-works.** For the work laptop the relay has by far the best chance, though no certainty. It also takes away the weakest spot of Tailscale
-here, a computer that is open wider than meant. But it comes after the test with two real computers, since it adds
-nothing to whether the music is in step, and after a look at whether the work laptop allows it at all (section 8.6).
+**Recommendation: the relay as the way between homes, with the private network as the other way.** For the work laptop
+the relay has by far the best chance, though no certainty. It also takes away the weakest spot of Tailscale here, a
+computer that is open wider than meant. It was built at the user's request. Still to be tried first: two real
+computers at home, since a relay adds nothing to whether the music is in step, and whether the work laptop allows it
+at all (section 8.6).
 
 #### The private network
 
@@ -379,32 +380,37 @@ directions.
 **How a line is made**
 
 1. The host opens a *control line* and gives the relay's password and the name of a room. Without the password nobody
-   can open a room, so that strangers cannot use the server to pass on whatever they like. A company that inspects its traffic could read that
-   password, so host from home and join from work.
+   can open a room, so that strangers cannot use the server to pass on whatever they like. A company that inspects its
+   traffic could read that password, so host from home and join from work.
 2. A guest connects with the name of the room, twice: for messages and for songs.
 3. For each, the relay gives the host a one-time number over the control line. The host makes a new connection with
    that number, and the relay ties the two together.
 4. Guest and host agree on encryption *through* that line. Then comes `hello`, as at home.
 
-| Between | Message | Fields |
+| Between | Line of text | Answer |
 |---|---|---|
-| host to relay | `room` | `protocol`, `name`, `password` |
-| guest to relay | `enter` | `protocol`, `name` |
-| relay to host | `knock` | `number` |
-| host to relay | `take` | `number` |
-| relay to either | `closed` | `reason` (`no_room`, `full`, `password`, `version`, `busy`) |
+| host to relay | `room 1 NAME PASSWORD` | `yes`, and later `knock NUMBER` for each line that a guest makes |
+| guest to relay | `enter 1 NAME` | `yes` when the host has come |
+| host to relay, on a new line | `take NUMBER PASSWORD` | `yes`; from then on the two are tied |
+| relay to anyone | | `no REASON`: `no_room`, `full`, `password`, `version`, `busy`, `gone` |
 
-**The code** then holds the domain name, the secret, and the fingerprint of the host's certificate (below). That is
-about 80 characters, for pasting. The name of the room is computed from the secret, so that the relay never learns the
-secret itself. Codes for the home network stay as they are.
+**The code** then holds the name of the server and a secret of 128 bits, about 68 characters in all, for pasting. The
+name of the room is computed from the secret, so that the relay never learns the secret itself.
 
 **Encrypted from end to end.** Web encryption ends at the server, and in a company sometimes before it (section 8.6).
-So there is a second layer inside, between guest and host. Use TLS once more, by Windows: the host makes a certificate
-for this jam, and its fingerprint is in the code. The guest accepts that certificate and no other. This way no trust
-in the server is needed, and no encryption is invented here. Windows allows it: with [manual
-validation](https://learn.microsoft.com/en-us/windows/win32/secauthn/manually-validating-schannel-credentials) the
-program checks the certificate itself, and then *must* do so. The guest's proof is tied to that same fingerprint.
-**This has to be looked at by someone who does it for a living** before it is relied on.
+So there is a second layer inside, between guest and host. An earlier draft proposed TLS once more, with a certificate
+for each jam. What is built is better suited: the [Noise protocol](https://noiseprotocol.org/noise.html), in the form
+NNpsk0 with X25519, AES-256-GCM and SHA-256. Both sides make new keys for each connection, and only who knows the
+secret of the code can take part. It needs no certificate, it is a published protocol and not one made up here, and it
+can be compared to examples of others. The cryptography is that of Windows. It is used at home as well.
+
+- What it gives: nobody without the code can read along or change anything. Whoever records everything and gets the
+  code *later* still cannot read it, because the keys of each connection are gone.
+- What it does not give: **everybody with the code has the same secret.** Someone who has the code *and* sits in
+  between, such as the owner of the server, can pose as the host and read along. Among friends that is acceptable. It
+  does mean that the code must not travel over a network one wants to keep out (section 8.6).
+- **It has not been looked at by someone who does this for a living.** I read the code, and saw nothing that goes
+  against the protocol. That is no such review.
 
 **Things to get right**
 
@@ -415,13 +421,15 @@ program checks the certificate itself, and then *must* do so. The guest's proof 
   send a WebSocket ping every 20 seconds, on every line.
 - **Clocks.** The way over the server is longer, and may be uneven. The comparison of section 4.1 takes care of the
   first; the second costs half the difference.
-- **Limits.** 6 guests a room, a few rooms at a time, a pause after each wrong password, and a maximum of traffic for
-  each day, so that a fault cannot use up what the server has for a month.
+- **Limits.** 8 rooms and 120 lines at a time, and 50 GB a day, so that a fault cannot use up what the server has for
+  a month. There is no pause after a wrong password: it is long enough that guessing is hopeless, and a pause would
+  let strangers lock out the host. They can still take up all lines for a while; then a jam cannot start, and nothing
+  leaks.
 - **If the server is gone,** it is as a lost connection. The people at home can go on with a jam on the home network.
 
-**The relay in Blood or not?** It is a small program on Linux, where Blood is less experimental than on Windows. Since
-the web server does the encryption, Blood's own is not needed. It faces the internet, though, so it gets the tests of
-section 8.5 too, and runs as a user of its own that can do nothing else.
+**The relay is written in Blood** (`relay.blood`), for Linux. The web server does the web encryption, so Blood's own
+is not used. How to set it up is in [`docs/relay.md`](https://github.com/DavySc/pulse/blob/e51fe69/docs/relay.md) on
+that branch. It faces the internet, so section 8.5 goes for it too.
 
 ## 4. Clocks and drift
 
@@ -725,7 +733,7 @@ too. pulse should not come with a relay that is ready for everybody: each group 
 | Whoever has the invite code | the host's addresses; and can knock, as long as the jam lasts |
 | Members | all names, everybody's shared list, whose each song is, and who picked it; borrowed songs, while there |
 | The host | also the address and pulse version of each guest |
-| Someone on the network between | **everything, the music and the lists too**, unless the network encrypts |
+| Someone on the network between | that there is a connection and how much goes over it; not the music or the lists, if the encryption of section 3.10 is sound |
 
 Never sent: file names, folders, other tags, the full-size cover, what someone kept out, or what they play outside a
 jam. Section 8.3 is about what can be *reached*. The name is what the person types; pulse does not take it from Windows.
@@ -742,9 +750,9 @@ are libraries and music on it.
   [fd7a:115c:a1e0::/48](https://tailscale.com/docs/reference/reserved-ip-addresses)). Someone who opens a port in
   their router still gets no jam with the open internet. This is a limit in the program, not a line in a manual.
 - **Between homes the private network encrypts**, [from end to
-  end](https://tailscale.com/docs/concepts/tailscale-encryption), also over Tailscale's relays. At home nothing does.
-  On your own Wi-Fi that is the trust you have in who is on it. On that of a hotel, a school or an office it is not
-  good enough, and pulse should say so when it starts a jam.
+  end](https://tailscale.com/docs/concepts/tailscale-encryption), also over Tailscale's relays. At home the Noise
+  protocol does (section 3.10). As long as nobody has reviewed how that is done, do not lean on it on the Wi-Fi of a
+  hotel or a school.
 - **Who gets in** takes three things: reach, the secret, and the host's yes. Both sides send an HMAC-SHA-256 of the
   secret and both nonces, with a different word in it for host and guest. The song connection needs the ticket from
   `welcome`. This keeps out people without the code. It does not stop someone who can change the traffic, who could
@@ -753,8 +761,9 @@ are libraries and music on it.
   on a Windows machine of GitHub ([trial](https://github.com/DavySc/pulse/actions/runs/53050314467), made and run by
   another session; I read the log). Three websites and a download of 20 MB came through. Expired, self-signed and
   otherwise wrong certificates were all refused. A step took at most 0.17 ms once connected, and 12 ms while
-  connecting. That is fast enough for the loop of section 4.4. Only the side that *calls* was tried. The side of the
-  host, which has to show a certificate, was not.
+  connecting. That is fast enough for the loop of section 4.4. pulse only ever *calls* a server, so it needs no
+  certificate of its own. From guest to host there is the Noise protocol inside (section 3.10), also at home. That has
+  not been reviewed by a specialist.
 
 ### 8.3 Only music that pulse can see
 
@@ -801,9 +810,9 @@ is to be checked.
 
 ### 8.4 The private network: limit it to pulse
 
-**Read this before sharing a computer.** With Tailscale's
-[standard rules](https://tailscale.com/docs/reference/examples/acls) (`"src": ["*"]`, `"dst": ["*:*"]`), a friend to whom
-you share your computer can try *every* port on it, not only pulse's. The documentation counts friends you share with
+**Read this before sharing a computer.** With Tailscale's [standard
+rules](https://tailscale.com/docs/reference/examples/acls) (`"src": ["*"]`, `"dst": ["*:*"]`), a friend to whom you
+share your computer can try *every* port on it, not only pulse's. The documentation counts friends you share with
 [among that `*`](https://tailscale.com/docs/reference/syntax/policy-file). pulse cannot prevent this.
 
 **The host does this once.** Guests need none of it: they share nothing, so nothing of theirs can be reached.
@@ -878,8 +887,12 @@ Friends too can have a version with a fault, or a broken file.
 | A company that inspects its traffic | **everything** | that it is not a website, when, and how much |
 
 Inspecting works like this: the company puts a certificate of its own on its laptops, and opens and closes the
-encryption in between. Windows trusts that certificate, so pulse would not notice. That is why the second layer
-belongs in the *first* version of the relay, and not in a later one.
+encryption in between. Windows trusts that certificate, so pulse would not notice. That is why the second layer is in
+the first version of the relay.
+
+**So do not send the code through your work.** Not by work mail, not in a work chat. A company that has the code and
+opens the web encryption could read along after all. Send it to your phone and type or scan it over, or read it out.
+And programs of the company on the laptop itself can always see more than what goes over the network.
 
 **On a work laptop**
 
@@ -908,9 +921,9 @@ If the first or second fails, a relay does not help, and that is good to know be
 
 ### 9.1 What is built, and how it differs
 
-Another session built a first jam for the home network on the branch `claude/eager-pascal-qe1nsg`. It is not merged
-and not released. This list comes from that session; I read parts of the code and saw that its builds on Windows pass,
-and did not try it.
+Another session built a first jam on the branch `claude/eager-pascal-qe1nsg`, for the home network and through a relay
+(at commit `e51fe69`). It is not merged and not released. This list comes from that session. I read the parts for the
+relay and the encryption, and saw that the build on Windows passes. I did not try it.
 
 | Here | Built |
 |---|---|
@@ -921,10 +934,17 @@ and did not try it.
 | `play` a song now | Enter adds it to the queue |
 | coming back within 30 seconds | in the rules, not yet in the player |
 | IPv6 | not there |
+| a company proxy with an address of its own | not there |
+| the relay restarts during a jam | the jam ends for the guests, and the host has to start anew |
 
 **Measured** by that session, with two whole programs on Linux and *imitated* sound cards 200 to 300 millionths apart:
 at most about 1.5 ms apart, and about 2 ms for a guest who came late over a line like that between two homes. On
 Windows two programs went through a whole jam in real consoles, without a sound card.
+
+**Measured** through the relay, also by that session and with imitated cards: three programs with 12 ms each way
+stayed within about 5 ms. Of 22 MB that passed the relay, none held a title, a tag or a message. A line survived 70
+seconds of silence behind nginx. On Windows a whole jam went over port 443 with Caddy, and a server with an untrusted
+certificate was refused before the password was sent. Not tried: a real server on the internet, and a work laptop.
 
 ### 9.2 The steps
 
@@ -952,9 +972,9 @@ section 7. But it is not what is wanted, so I see it as a test build on the way 
 **Step 2: comfort.** Coming back within 30 seconds, jumping, the order of the queue, covers, keeping albums out,
 the delay setting for Bluetooth, finding jams on the home network, 6 people.
 
-**Step 3: through a relay,** for jams between homes and on a work laptop (section 3.10). In this order: the three
-tries on the laptop; the encryption from end to end, also on the side of the host; the relay itself; then a jam over
-it. It can come before step 2, if the laptop matters more than comfort.
+**Step 3: through a relay,** for jams between homes and on a work laptop (section 3.10; built, not released). Left:
+the three tries on the laptop, setting it up on the real server, a jam over it, and a review of the encryption by
+someone who does that for a living.
 
 **Step 4: directly from owner to listener,** where the network allows it, and otherwise through the host as before. It
 makes a slow host less of a problem. If that is not enough, a lossy form.
@@ -962,9 +982,9 @@ makes a slow host less of a problem. If that is not enough, a lossy form.
 **Step 5: only if wanted.** The jam goes on when the host leaves; tighter timing for loudspeakers.
 
 **Settled by the user:** one shared library in a jam, access that ends on leaving, everybody curates, only music that
-pulse can see. Between homes a private network was fine; the later wish is a relay on their own server.
+pulse can see. Between homes a relay on their own server; a private network is fine too.
 
-**Still open:** whether to build the relay, and when (2.3); whether the song that is on may finish when its owner
+**Still open:** whether the song that is on may finish when its owner
 leaves (6.2; proposed: yes), and whether everything is shared unless kept out, or nothing unless chosen (5.1;
 proposed: everything, with the number shown first).
 
@@ -991,5 +1011,5 @@ since Blood sets `TCP_NODELAY` by itself (read in its source by the trial sessio
 9. How large are real FLAC files, and lists of real libraries?
 10. Does Windows Firewall look at traffic that comes in through Tailscale?
 11. Does the work laptop let pulse run, and let it reach the server? Is there a proxy (section 8.6)?
-12. Can Windows' TLS be used from Blood on the side that shows a certificate, and make one for each jam?
+12. Who can review the encryption of section 3.10?
 13. How much traffic a month is included with the server?
