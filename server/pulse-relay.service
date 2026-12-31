@@ -1,0 +1,34 @@
+# The relay for jams of pulse. See docs/relay.md.
+[Unit]
+Description=Relay for jams of pulse
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/pulse-relay
+# PULSE_RELAY_PASSWORD, and if wanted PULSE_RELAY_PORT and PULSE_RELAY_DAILY_GB.
+EnvironmentFile=/etc/pulse-relay.env
+Restart=on-failure
+RestartSec=5
+
+# A user of its own that can do nothing but answer on this computer.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+MemoryMax=200M
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

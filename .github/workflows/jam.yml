@@ -62,6 +62,23 @@ jobs:
         with:
           name: pulse-jam-test
           path: pulse.exe
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh -o install.sh
+          sh install.sh --version 0.0.26
+          BLOOD_CPU=generic ~/.blood/bin/blood build pulse.relay.main -o pulse-relay
+          ./pulse-relay --version
+          # It has to run on servers that are not new.
+          test "$(objdump -T pulse-relay | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)" = GLIBC_2.34
+          mkdir out && cp pulse-relay server/pulse-relay.service server/nginx.conf docs/relay.md out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulse-relay-linux-x64
+          path: out
   jam-spec:
     runs-on: ubuntu-latest
     timeout-minutes: 30

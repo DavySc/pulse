@@ -15,5 +15,10 @@
     - [ ] What is awkward or missing while picking songs together?
 - [ ] **Find out whether sending songs to friends is allowed** (section 7 of `docs/shared-listening.md`, on the branch
   `claude/shared-listening-protocol`). Ask someone who knows, before it is published.
+- [ ] **Set up the relay on the server** (`docs/relay.md`) and try a jam over it.
+  - [ ] On the work laptop, if that is allowed there: does `.\pulse.exe --version` run, does a browser open the domain, and
+    is there a proxy in Settings, Network & internet, Proxy?
+- [ ] Have the encryption looked at by someone who does that for a living: `jam_seal.blood`, `jam_crypt.blood`,
+  `jam_tls.blood`.
 - [ ] Try it between two homes over Tailscale, with the rule of section 8.4 that lets friends reach only pulse. Do not
   share a computer for this before that rule is in place.

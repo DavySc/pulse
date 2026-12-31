@@ -63,8 +63,10 @@ needed, is only in memory, and is gone when you leave. To share less, give a fol
 
 - Others see titles, artists and albums, and can hear those songs while they are in. File names, folders, comments and
   all other files stay unseen. A changed pulse could keep what it hears, so do this with friends.
-- It only works on home and private networks, on port 7857. The first time, Windows asks the host whether pulse may be
-  reached: allow it for private networks. At home nothing is encrypted.
+- `--jam` only works on home and private networks, on port 7857. The first time, Windows asks the host whether pulse
+  may be reached: allow it for private networks.
+- Between homes it can go over a server of your own, with `pulse --online`: see [docs/relay.md](docs/relay.md).
+- What goes from one to the other is encrypted, whatever is in between. No expert has looked at that yet.
 - Not there yet: jumping, changing the order of the queue, covers of other people's songs, coming back by itself after
   a lost connection, and songs that follow each other without a gap.
 - In a jam a sample is left out or doubled now and then to stay in step. Outside a jam songs play exactly as they are.
@@ -95,6 +97,7 @@ tests and publishes it (`.github/workflows/build.yml`), and installed copies pic
 - `settings.blood`, `session.blood`: the volume and the place, from one session to the next
 - `loudness.blood`: ReplayGain
 - `jam.blood` and the other files that start with `jam`: listening together. `spec` has its rules in TLA+
+- `relay.blood`, `web_line.blood`: the relay for a server, which also is a program of its own
 - `theme.blood`: the colours, and how they follow the cover
 - `updates.blood`, `update.ps1`: newer versions
 - `spectrum.blood`, `app.blood`, `view.blood`, `main.blood`: the bars, the keys, the looks, the start
