@@ -294,14 +294,14 @@ tuned.
 ### 3.8 What was checked
 
 The rules are written down twice in a form that a program can search through, on the branch `claude/eager-pascal-qe1nsg`.
-Another session made both; its [README](https://github.com/DavySc/pulse/blob/e4fadc3/spec/README.md) has the details.
+Another session made both; its [README](https://github.com/DavySc/pulse/blob/8d68b40/spec/README.md) has the details.
 
-| | [`spec/Jam.tla`](https://github.com/DavySc/pulse/blob/e4fadc3/spec/Jam.tla) | [`jam_rules.blood`](https://github.com/DavySc/pulse/blob/e4fadc3/jam_rules.blood) |
+| | [`spec/Jam.tla`](https://github.com/DavySc/pulse/blob/8d68b40/spec/Jam.tla) | [`jam_rules.blood`](https://github.com/DavySc/pulse/blob/8d68b40/jam_rules.blood) |
 |---|---|---|
 | Checks | the design | the code that is to decide in a jam; the player does not use it yet |
 | With | TLA+ and its checker TLC | Blood's `verify` package |
 | Reported there | nine situations hold; each of 11 rules left out goes wrong | the same nine hold; nine planted mistakes are found |
-| Confirmed here | five of the nine situations so far | not run by me. On Windows the build of that commit failed: 4 of its tests, that of the planted mistakes among them, ran into the limit of 30 seconds. No rule was found broken |
+| Confirmed | I ran it again: all nine hold, and all 11 go wrong when left out | by the build [on Windows](https://github.com/DavySc/pulse/actions/runs/52965190285), where all tests pass. I did not run it myself |
 
 They go through *every* order of events with a host, two guests and two or three songs. What they look for: nobody has a
 borrowed song outside the jam; no key press does what its sender did not mean; no song starts too early, or without
@@ -314,9 +314,14 @@ were choices that had to be made for it.
 repeats a request after coming back, while the first one still arrives late.
 
 **What this says nothing about:** larger jams; time, clocks and sound; songs that have partly arrived; `seek`, `back`,
-`play`, `move` and `remove`; the invite code; members who send what they should not. In the models waiting ends only when
-nothing else can help. Whether the rules also hold when the clocks of section 3.7 end it at *any* moment is being
-checked.
+`play`, `move` and `remove`; the invite code; members who send what they should not. 
+
+**Clocks that end waiting too early.** In both, waiting ends only when nothing else can help. A real clock does not know
+that. So I changed one condition in a copy of `Jam.tla`, to let waiting end at *any* moment. The rules about what must
+never happen still held in five of the nine situations: leaving, a song that two have, coming late, the host ending it,
+and being stuck. The four larger ones were not finished when this was written, and what must come in the end was not
+looked at in this form. So the lengths of time in section 3.7 can be chosen by feel, as far as this shows: a clock that
+is set badly costs a song or a moment of silence, and gives nobody a song they should not have.
 
 ### 3.9 Versions
 
