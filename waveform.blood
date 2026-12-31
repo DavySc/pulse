@@ -1,0 +1,95 @@
+/// How loud the song is from start to end, for the seek bar. It takes a second reader over the file, which
+/// decodes a little between two pictures, so the shape grows from the left within seconds and the music
+/// never waits for it.
+namespace pulse
+
+const BINS: u64 = 256
+/// The time it may take between two pictures.
+const WAVE_BUDGET_NS: u64 = 5_000_000
+/// One sample in this many is looked at.
+const WAVE_STEP: u64 = 8
+
+pub linear struct Waveform {
+    stream: Option<Stream> = .None
+    /// The sum of the squares in each part of the song, and how many there are.
+    power: Vec<f32> = []
+    count: Vec<u32> = []
+}
+
+fn Waveform.drop_stream(mut w: Waveform) needs { std.sys.Fs } {
+    if std.mem.replace(mut w.stream, .None) is .Some(s) { s.close() }
+}
+
+pub fn Waveform.close(move w: Waveform) needs { std.sys.Fs } {
+    let Waveform { stream, .. } = move w
+    if move stream is .Some(s) { s.close() }
+}
+
+pub fn Waveform.busy(w: Waveform) -> bool { w.stream is .Some(_) }
+
+/// Starts on another song.
+pub fn Waveform.start(mut w: Waveform, path: str) needs { std.sys.Fs } {
+    w.drop_stream()
+    w.power = Vec.filled(BINS, 0.0f32)
+    w.count = Vec.filled(BINS, 0u32)
+    let opened = try { Option.Some(Stream.open(path)?) } catch { std.sys.IoError { .. } | NotFlac {} => .None }
+    if move opened is .Some(s) {
+        // Without a length there is no telling where in the song a sample is.
+        if s.layout.total == 0 { s.close() }
+        else if std.mem.replace(mut w.stream, .Some(move s)) is .Some(old) { old.close() }
+    }
+}
+
+/// Works for `budget` nanoseconds, or until the song is done.
+pub fn Waveform.step(mut w: Waveform, budget: u64) needs { std.sys.Fs } {
+    let until = std.perf.now_ns() + budget
+    let .Some(s) = std.mem.replace(mut w.stream, .None) else { return }
+    while std.perf.now_ns() < until {
+        // A file that cannot be read any more has had its say; the player reports it.
+        let at = s.next_frame() ?? Option.None
+        let .Some(first) = at else { return s.close() }
+        w.add(s, first)
+    }
+    if std.mem.replace(mut w.stream, .Some(move s)) is .Some(old) { old.close() }
+}
+
+fn Waveform.add(mut w: Waveform, s: Stream, first: u64) {
+    let (width, stride) = (s.width(), s.stride())
+    let channels = s.layout.channels.to_u64()
+    let n = s.pcm.len() / stride
+    let i: u64 = 0
+    let turn: u64 = 0
+    while i < n {
+        // The channels take turns. The top byte or two of a sample say enough.
+        let at = i * stride + (turn % channels) * width
+        let x = if width == 1 { s.pcm[at].to_i8().to_f32() / 128.0 }
+            else { std.bytes.load_i16_le(s.pcm, at + width - 2).to_f32() / 32768.0 }
+        let bin = std.num.min((first + i) * BINS / s.layout.total, BINS - 1)
+        w.power[bin] = w.power[bin] + x * x
+        w.count[bin] = w.count[bin] + 1
+        i += WAVE_STEP
+        turn += 1
+    }
+}
+
+/// The song in `columns` heights from 0 to 1, against its loudest part; 0 where it is not known yet.
+pub fn Waveform.heights(w: Waveform, columns: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(columns, 0.0f32)
+    if w.power.is_empty() { return out }
+    let loudest: f32 = 0.0
+    for c in 0..columns {
+        let from = c * BINS / columns
+        let (power, count) = (0.0f32, 0u32)
+        for b in from..std.num.max((c + 1) * BINS / columns, from + 1) {
+            power += w.power[b]
+            count += w.count[b]
+        }
+        if count > 0 { out[c] = std.f32.sqrt(power / count.to_f32()) }
+        loudest = std.num.max(loudest, out[c])
+    }
+    if loudest > 0.0 {
+        // Bent a little, so that a loud song has some shape too.
+        for h in mut out { h = std.f32.pow(h / loudest, 1.5) }
+    }
+    out
+}

@@ -1,0 +1,105 @@
+/// The spectrum: how loud each part of the pitch range is right now, as bars that rise at once and
+/// sink slowly.
+namespace pulse
+
+const FFT_SIZE: u64 = 2048
+const LOWEST: f32 = 40.0
+const HIGHEST: f32 = 16_000.0
+/// How far a bar sinks in one frame.
+const FALL: f32 = 0.045
+/// How many frames the mark above a bar stays, and how far it sinks in a frame after that.
+const HOLD: u8 = 14
+const MARK_FALL: f32 = 0.02
+
+pub struct Spectrum {
+    window: Vec<f32>
+    re: Vec<f32>
+    im: Vec<f32>
+    scratch: Vec<u8> = []
+    /// 0 to 1, from low to high.
+    bars: Vec<f32> = []
+    /// How high each bar was a moment ago.
+    marks: Vec<f32> = []
+    hold: Vec<u8> = []
+}
+
+pub fn Spectrum.new() -> Spectrum {
+    Spectrum { window: audio.hann_window(FFT_SIZE), re: Vec.filled(FFT_SIZE, 0.0f32), im: Vec.filled(FFT_SIZE, 0.0f32) }
+}
+
+/// Whether all bars are down, so nothing moves until there is sound.
+pub fn Spectrum.at_rest(s: Spectrum) -> bool {
+    for b in s.bars { if b > 0.0 { return false } }
+    for m in s.marks { if m > 0.0 { return false } }
+    true
+}
+
+/// How loud the low end is, for things that move with the beat.
+pub fn Spectrum.beat(s: Spectrum) -> f32 {
+    let n = std.num.min<u64>(s.bars.len(), 5)
+    if n == 0 { return 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..n { sum += s.bars[i] }
+    sum / n.to_f32()
+}
+
+/// Shows `count` bars; with no device to listen to, they sink.
+pub fn Spectrum.update(mut s: Spectrum, d: Device, playing: bool, count: u64) needs { WaveOut } {
+    if s.bars.len() != count {
+        s.bars = Vec.filled(count, 0.0f32)
+        s.marks = Vec.filled(count, 0.0f32)
+        s.hold = Vec.filled(count, 0u8)
+    }
+    for b in mut s.bars { b = std.num.max(b - FALL, 0.0) }
+    if playing && d.h != 0 && count > 0 { s.listen(d) }
+    for i in 0..count {
+        if s.bars[i] >= s.marks[i] {
+            s.marks[i] = s.bars[i]
+            s.hold[i] = HOLD
+        } else if s.hold[i] > 0 { s.hold[i] = s.hold[i] - 1 }
+        else { s.marks[i] = std.num.max(s.marks[i] - MARK_FALL, s.bars[i]) }
+    }
+}
+
+/// Raises the bars to what is heard now.
+fn Spectrum.listen(mut s: Spectrum, d: Device) needs { WaveOut } {
+    let count = s.bars.len()
+    d.hear(mut s.scratch, mut s.re)
+    for i in 0..FFT_SIZE {
+        s.re[i] = s.re[i] * s.window[i]
+        s.im[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut s.re, mut s.im, FFT_SIZE)
+    let per_bin = d.rate.to_f32() / FFT_SIZE.to_f32()
+    let top = std.num.min(HIGHEST, d.rate.to_f32() * 0.46)
+    let step = std.f32.pow(top / LOWEST, 1.0 / count.to_f32())
+    let from = LOWEST
+    for i in 0..count {
+        let to = from * step
+        s.bars[i] = std.num.max(s.bars[i], s.level(from / per_bin, to / per_bin, from))
+        from = to
+    }
+}
+
+/// The height of the bar for the bins from `a` to `b`, at pitch `hz`.
+fn Spectrum.level(s: Spectrum, a: f32, b: f32, hz: f32) -> f32 {
+    let power: f32 = 0.0
+    if b - a < 1.0 {
+        // A low bar is narrower than a bin: take what lies between two.
+        let mid = (a + b) * 0.5
+        let i = mid.to_u64()
+        let part = mid - i.to_f32()
+        power = s.power(i) * (1.0 - part) + s.power(i + 1) * part
+    } else {
+        for i in a.to_u64()..b.to_u64() + 1 { power = std.num.max(power, s.power(i)) }
+    }
+    // A full-scale tone gives a quarter of the size. Music gets quieter as it goes up; lift it to match.
+    let quarter = FFT_SIZE.to_f32() / 4.0
+    let db = 10.0 * std.f32.log10(power / (quarter * quarter) + 0.000000000001) + 3.5 * std.f32.log2(hz / 1000.0)
+    std.num.clamp((db + 62.0) / 52.0, 0.0, 1.0)
+}
+
+fn Spectrum.power(s: Spectrum, i: u64) -> f32 {
+    let k = std.num.min(i, FFT_SIZE / 2)
+    s.re[k] * s.re[k] + s.im[k] * s.im[k]
+}

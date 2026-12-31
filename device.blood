@@ -1,0 +1,169 @@
+/// The sound card, through `winmm`: a ring of small blocks that Windows plays one after another.
+/// The ring is the only place where decoded sound waits, and it is also what the spectrum looks at.
+namespace pulse
+
+/// `winmm` keeps the addresses it is given, so the ring is memory from Windows that never moves, and is
+/// only touched by copying to and from it.
+extern service WaveOut {
+    fn open(mut h: u64, device: u32, @ptr format: [u8], callback: u64, instance: u64, flags: u32) -> u32 = "waveOutOpen"
+    fn prepare(h: u64, header: u64, size: u32) -> u32 = "waveOutPrepareHeader"
+    fn unprepare(h: u64, header: u64, size: u32) -> u32 = "waveOutUnprepareHeader"
+    fn play(h: u64, header: u64, size: u32) -> u32 = "waveOutWrite"
+    fn pause(h: u64) -> u32 = "waveOutPause"
+    fn resume(h: u64) -> u32 = "waveOutRestart"
+    fn reset(h: u64) -> u32 = "waveOutReset"
+    fn close(h: u64) -> u32 = "waveOutClose"
+    fn set_volume(h: u64, volume: u32) -> u32 = "waveOutSetVolume"
+    fn alloc(at: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn free(at: u64, size: u64, kind: u32) -> i32 = "VirtualFree"
+    fn put(to: u64, @ptr from: [u8], n: u64) = "RtlMoveMemory"
+    fn take(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+}
+
+/// Blocks of a fiftieth of a second, twenty of them: 0.4 s, enough to sit out a busy moment.
+const BLOCKS_PER_SECOND: u64 = 50
+const BLOCKS: u64 = 20
+/// `sizeof(WAVEHDR)`, and where `dwFlags` is in it.
+const HEADER: u64 = 48
+const HEADER_FLAGS: u64 = 24
+const FLAG_DONE: u32 = 1
+const DEFAULT_DEVICE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub struct NoDevice {}
+
+pub struct Device {
+    /// 0 when closed.
+    h: u64 = 0
+    ring: u64 = 0
+    rate: u32 = 0
+    channels: u8 = 0
+    /// Samples per channel in a block.
+    frames: u64 = 0
+    /// Blocks handed over, and blocks played, since the last reset.
+    written: u64 = 0
+    done: u64 = 0
+}
+
+fn Device.block_bytes(d: Device) -> u64 { d.frames * d.channels.to_u64() * 4 }
+fn Device.header(d: Device, block: u64) -> u64 { d.ring + (block % BLOCKS) * HEADER }
+fn Device.data(d: Device, block: u64) -> u64 { d.ring + BLOCKS * HEADER + (block % BLOCKS) * d.block_bytes() }
+
+/// `WAVEFORMATEXTENSIBLE` for 32-bit whole numbers. All 32 bits are said to count, whatever the file has:
+/// Windows refuses to hear that only 16 do.
+fn wave_format(rate: u32, channels: u8) -> Vec<u8> {
+    let f: Vec<u8> = []
+    let stride = channels.to_u32() * 4
+    f.push_u16_le(0xfffe)
+    f.push_u16_le(channels.to_u16())
+    f.push_u32_le(rate)
+    f.push_u32_le(rate * stride)
+    f.push_u16_le(stride.to_u16())
+    f.push_u16_le(32)
+    f.push_u16_le(22)
+    f.push_u16_le(32)
+    // Which speakers: FLAC's channel orders, 1 to 8 channels.
+    let masks: [u32; 8] = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3f, 0x70f, 0x63f]
+    f.push_u32_le(masks[channels.to_u64() - 1])
+    f.push_bytes(b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71")
+    f
+}
+
+pub fn Device.close(mut d: Device) needs { WaveOut } {
+    if d.h != 0 {
+        let _ = WaveOut.reset(d.h)
+        for i in 0..BLOCKS { let _ = WaveOut.unprepare(d.h, d.header(i), HEADER.to_u32()) }
+        let _ = WaveOut.close(d.h)
+    }
+    if d.ring != 0 { let _ = WaveOut.free(d.ring, 0, 0x8000) }
+    d = Device {}
+}
+
+/// Opens the device for this sound, closing what was open.
+pub fn Device.open(mut d: Device, l: Layout) needs { WaveOut } fails { NoDevice } {
+    d.close()
+    let h: u64 = 0
+    if WaveOut.open(mut h, DEFAULT_DEVICE, wave_format(l.rate, l.channels), 0, 0, 0) != 0 { fail NoDevice {} }
+    d = Device { h, rate: l.rate, channels: l.channels, frames: l.rate.to_u64() / BLOCKS_PER_SECOND }
+    d.ring = WaveOut.alloc(0, BLOCKS * (HEADER + d.block_bytes()), 0x3000, 4)
+    if d.ring == 0 {
+        d.close()
+        fail NoDevice {}
+    }
+    for i in 0..BLOCKS {
+        // The memory starts as zeros; a header needs only its address and length.
+        let header: Vec<u8> = []
+        header.push_u64_le(d.data(i))
+        header.push_u32_le(d.block_bytes().to_u32())
+        WaveOut.put(d.header(i), header, header.len())
+        let _ = WaveOut.prepare(h, d.header(i), HEADER.to_u32())
+    }
+}
+
+/// Whether sound like this can be played without opening the device again.
+pub fn Device.fits(d: Device, l: Layout) -> bool { d.h != 0 && d.rate == l.rate && d.channels == l.channels }
+
+/// Sees which blocks have been played.
+pub fn Device.poll(mut d: Device) needs { WaveOut } {
+    let flags: [u8; 4] = [0u8; 4]
+    while d.done < d.written {
+        WaveOut.take(mut flags, d.header(d.done) + HEADER_FLAGS, 4)
+        if (std.bytes.load_u32_le(flags, 0) & FLAG_DONE) == 0 { break }
+        d.done += 1
+    }
+}
+
+pub fn Device.full(d: Device) -> bool { d.written - d.done >= BLOCKS }
+pub fn Device.idle(d: Device) -> bool { d.written == d.done }
+
+/// Hands over one whole block.
+pub fn Device.write(mut d: Device, block: [u8]) needs { WaveOut } fails { NoDevice } {
+    assert block.len() == d.block_bytes() && !d.full()
+    WaveOut.put(d.data(d.written), block, block.len())
+    // This fails when the device has gone, such as headphones that were pulled out.
+    if WaveOut.play(d.h, d.header(d.written), HEADER.to_u32()) != 0 { fail NoDevice {} }
+    d.written += 1
+}
+
+/// Drops everything that has not been played yet.
+pub fn Device.flush(mut d: Device) needs { WaveOut } {
+    if d.h != 0 { let _ = WaveOut.reset(d.h) }
+    d.written = 0
+    d.done = 0
+}
+
+pub fn Device.set_paused(d: Device, paused: bool) needs { WaveOut } {
+    if d.h != 0 { let _ = if paused { WaveOut.pause(d.h) } else { WaveOut.resume(d.h) } }
+}
+
+/// Sets the volume, 0 to 100. The ear hears loudness in ratios, and Windows bends the value it is given the
+/// other way; the cube, by measurement, leaves about a square, so that each step sounds alike.
+pub fn Device.set_volume(d: Device, percent: u64) needs { WaveOut } {
+    let v = (percent * percent * percent * 65_535 / 1_000_000).to_u32()
+    if d.h != 0 { let _ = WaveOut.set_volume(d.h, v | (v << 16)) }
+}
+
+/// Copies the sound being played now, and what comes right after, mixed to one channel. `out` is filled
+/// with silence past what is waiting.
+pub fn Device.hear(d: Device, mut scratch: Vec<u8>, mut out: Vec<f32>) needs { WaveOut } {
+    let channels = d.channels.to_u64()
+    let at: u64 = 0
+    let block = d.done
+    while at < out.len() && block < d.written {
+        let n = std.num.min(d.frames, out.len() - at)
+        scratch.resize_u8(d.block_bytes(), 0)
+        WaveOut.take(mut scratch, d.data(block), n * channels * 4)
+        let scale = 1.0 / (2147483648.0 * channels.to_f32())
+        for i in 0..n {
+            let sum: f32 = 0.0
+            for c in 0..channels { sum += std.bytes.load_i32_le(scratch, (i * channels + c) * 4).to_f32() }
+            out[at + i] = sum * scale
+        }
+        at += n
+        block += 1
+    }
+    while at < out.len() {
+        out[at] = 0.0
+        at += 1
+    }
+}

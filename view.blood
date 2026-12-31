@@ -1,0 +1,295 @@
+/// How it looks: a function of the app onto `terminal`'s grid, which sends only the cells that changed.
+namespace pulse
+
+const GROUND: u32 = 0x140c0f
+const RAISED: u32 = 0x2b1219
+const TEXT: u32 = 0xf3e6e4
+const SOFT: u32 = 0xb8969a
+const FAINT: u32 = 0x74545b
+const LINE: u32 = 0x3a2229
+const BLOOD: u32 = 0xe5304a
+/// From the foot of a bar to its tip.
+const HEAT: [u32; 5] = [0x5a0f20, 0xa5162f, 0xe5304a, 0xff7a5c, 0xffd0a0]
+const EIGHTHS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+fn ink(fg: u32, bg: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(bg)) }
+fn bold(fg: u32, bg: u32) -> terminal.Style {
+    terminal.style_full(terminal.hex_color(fg), terminal.hex_color(bg), terminal.ATTR_BOLD)
+}
+
+/// The colour a part `t` (0 to 1) of the way from `a` to `b`.
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let x = ((a >> shift) & 255).to_f32()
+        let y = ((b >> shift) & 255).to_f32()
+        out |= (x + (y - x) * t).to_u32() << shift
+    }
+    out
+}
+
+fn heat(t: f32) -> u32 {
+    let x = std.num.clamp(t, 0.0, 1.0) * (HEAT.len() - 1).to_f32()
+    let i = std.num.min(x.to_u64(), HEAT.len() - 2)
+    blend(HEAT[i], HEAT[i + 1], x - i.to_f32())
+}
+
+/// "3:07", or "1:02:03" from an hour on.
+fn clock(seconds: u64) -> str {
+    let out = ""
+    if seconds >= 3600 {
+        out.push("${seconds / 3600}:")
+        out.push_u64_pad_start(seconds / 60 % 60, 2, std.text.Char('0'))
+    } else { out.push("${seconds / 60}") }
+    out.push(":")
+    out.push_u64_pad_start(seconds % 60, 2, std.text.Char('0'))
+    out
+}
+
+fn width(s: str) -> u64 { ui.tokens.str_width_with(s, .Unicode) }
+
+/// Writes `s` in at most `w` cells; what does not fit ends in "…". Returns the column after it.
+fn put(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, style: terminal.Style) -> u64 {
+    if w == 0 || y >= g.rows || x >= g.cols { return x }
+    terminal.put_str_fit(mut g, x, y, w, s, style, .Right)
+}
+
+/// Writes `s` so that it ends just before `right`, and returns where it starts.
+fn put_right(mut g: terminal.Grid, right: u64, y: u64, s: str, style: terminal.Style) -> u64 {
+    let x = right.saturating_sub(width(s))
+    let _ = put(mut g, x, y, right - x, s, style)
+    x
+}
+
+/// How many spectrum bars fit: each is two cells and a gap.
+fn bar_count(cols: u64) -> u64 { std.num.min<u64>((cols + 1) / 3, 80) }
+
+pub fn draw(mut a: App, mut g: terminal.Grid) {
+    let (w, h) = (g.cols, g.rows)
+    g.cursor_visible = false
+    terminal.clear_rect(mut g, terminal.rect(0, 0, w, h), ink(TEXT, GROUND))
+    if w < 24 || h < 8 {
+        let _ = put(mut g, 0, 0, w, "pulse needs more room", ink(SOFT, GROUND))
+        return
+    }
+    let roomy = h >= 22
+    let left: u64 = 2
+    let right = w - 2
+    let y: u64 = if roomy { 1 } else { 0 }
+    draw_logo(a, mut g, left, right, y)
+    y += if roomy { 2 } else { 1 }
+    let tall = if roomy { std.num.clamp<u64>(h / 4, 4, 12) } else if h >= 16 { 3u64 } else { 0u64 }
+    // The cover stands beside the song and the bars, if it leaves them most of the width.
+    let inner = left
+    if roomy && w >= 60 && a.heard is .Some(_) && !a.cover.pixels.is_empty() {
+        let side = std.num.min(tall + 4, w / 6)
+        draw_cover(a.cover, mut g, left, y, side)
+        inner = left + side * 2 + 3
+    }
+    draw_song(a, mut g, inner, right, y)
+    y += if roomy { 4 } else { 2 }
+    a.place.bars = if tall > 0 { bar_count(right - inner) } else { 0 }
+    draw_bars(a.spectrum, mut g, inner, y, tall)
+    y += tall + (if roomy { 1u64 } else { 0u64 })
+    let lines: u64 = if roomy { 2 } else { 1 }
+    draw_progress(mut a, mut g, left, right, y, lines)
+    y += if roomy { 3 } else { 1 }
+    a.place.list_y = y
+    a.place.list_h = (h - 1).saturating_sub(y + (if roomy { 1u64 } else { 0u64 }))
+    draw_list(mut a, mut g, left, right)
+    draw_foot(a, mut g, left, right, h - 1)
+    if a.help { draw_help(mut g) }
+}
+
+fn draw_logo(a: App, mut g: terminal.Grid, left: u64, right: u64, y: u64) {
+    // The dot beats with the bass.
+    let x = put(mut g, left, y, 2, "● ", ink(blend(0x6b1426, 0xff6a6a, std.num.min(a.spectrum.beat() * 1.2, 1.0)), GROUND))
+    let _ = put(mut g, x, y, 5, "pulse", bold(BLOOD, GROUND))
+    let n = a.library.tracks.len()
+    let minutes = a.library.seconds / 60
+    let much = if minutes >= 60 { "${minutes / 60} h ${minutes % 60} min" } else { "$minutes min" }
+    let _ = put_right(mut g, right, y, "$n ${if n == 1 { "song" } else { "songs" }} · $much", ink(FAINT, GROUND))
+}
+
+/// The song in three lines, of which a small screen shows two.
+fn draw_song(a: App, mut g: terminal.Grid, left: u64, right: u64, y: u64) {
+    let room = right - left
+    let .Some((track, _)) = a.player.now() else {
+        let _ = put(mut g, left, y, room, "Nothing playing", bold(SOFT, GROUND))
+        let _ = put(mut g, left, y + 1, room, "Enter plays the selected song", ink(FAINT, GROUND))
+        return
+    }
+    let l = a.library
+    let t = l.tracks[track]
+    let _ = put(mut g, left, y, room, l.get(t.title), bold(TEXT, GROUND))
+    let by = "${l.get(t.artist)}  ·  ${l.get(t.album)}"
+    if t.year > 0 { by.push(" (${t.year})") }
+    let _ = put(mut g, left, y + 1, room, by, ink(SOFT, GROUND))
+    if g.rows < 22 { return }
+    let tenths = t.rate / 100 % 10
+    let khz = if tenths == 0 { "${t.rate / 1000}" } else { "${t.rate / 1000}.$tenths" }
+    let channels = match t.channels { 1 => "mono", 2 => "stereo", _ => "${t.channels} channels" }
+    let _ = put(mut g, left, y + 2, room, "${t.bits}-bit  $khz kHz  $channels", ink(FAINT, GROUND))
+}
+
+/// Two pixels to a cell, one above the other, which makes them square.
+fn draw_cover(c: Cover, mut g: terminal.Grid, x: u64, y: u64, rows: u64) {
+    let side = rows * 2
+    let p = c.sized(side)
+    for r in 0..rows {
+        for i in 0..side { let _ = put(mut g, x + i, y + r, 1, "▀", ink(p[r * 2 * side + i], p[(r * 2 + 1) * side + i])) }
+    }
+}
+
+fn draw_bars(s: Spectrum, mut g: terminal.Grid, left: u64, y: u64, tall: u64) {
+    if tall == 0 { return }
+    for i in 0..s.bars.len() {
+        let eighths = (s.bars[i] * (tall * 8).to_f32()).to_u64()
+        for r in 0..tall {
+            // The foot is always there, so that silence is a line and not a hole.
+            let part = std.num.min<u64>(eighths.saturating_sub(r * 8), 8)
+            if part == 0 && r > 0 { break }
+            let style = if part == 0 { ink(LINE, GROUND) } else { ink(heat((r.to_f32() + 0.5) / tall.to_f32()), GROUND) }
+            let glyph = EIGHTHS[std.num.max<u64>(part, 1)]
+            let _ = put(mut g, left + i * 3, y + tall - 1 - r, 1, glyph, style)
+            let _ = put(mut g, left + i * 3 + 1, y + tall - 1 - r, 1, glyph, style)
+        }
+        // The mark, if it is in a cell above the bar.
+        let mark = std.num.min((s.marks[i] * (tall * 8).to_f32()).to_u64(), tall * 8 - 1)
+        let r = mark / 8
+        if r > 0 && r * 8 >= eighths {
+            let style = ink(blend(heat((r.to_f32() + 0.5) / tall.to_f32()), GROUND, 0.35), GROUND)
+            let glyph = if mark % 8 < 4 { "▁▁" } else { "▔▔" }
+            let _ = put(mut g, left + i * 3, y + tall - 1 - r, 2, glyph, style)
+        }
+    }
+}
+
+fn draw_progress(mut a: App, mut g: terminal.Grid, left: u64, right: u64, top: u64, lines: u64) {
+    // The times are level with the foot of the waveform.
+    let y = top + lines - 1
+    let now: u64 = 0
+    let total: u64 = 0
+    if a.player.now() is .Some((track, sample)) {
+        let t = a.library.tracks[track]
+        total = t.seconds.to_u64()
+        now = sample / t.rate.to_u64()
+        if total > 0 { now = std.num.min(now, total) }
+    }
+    let paused = a.player.state is .Paused
+    let x = put(mut g, left, y, 2, if a.player.state is .Playing { "▶ " } else if paused { "‖ " } else { "■ " }, ink(BLOOD, GROUND))
+    // As wide as the total, so that the bar does not move when the time gets longer.
+    let elapsed = ""
+    let after = clock(total)
+    elapsed.push_pad_start(clock(now), after.len(), std.text.Char(' '))
+    x = put(mut g, x, y, 10, elapsed, ink(TEXT, GROUND)) + 1
+    let end = put_right(mut g, right, y, after, ink(FAINT, GROUND)) - 1
+    a.place.bar_x = x
+    a.place.bar_y = top
+    a.place.bar_h = lines
+    a.place.bar_w = end.saturating_sub(x)
+    let w = a.place.bar_w
+    if w < 2 { return }
+    let knob = if total > 0 { now * (w - 1) / total } else { 0 }
+    if total == 0 {
+        for i in 0..w { let _ = put(mut g, x + i, y, 1, "─", ink(LINE, GROUND)) }
+        return
+    }
+    let heights = a.waveform.heights(w)
+    for i in 0..w {
+        // Where it is silent, or not known yet, there is still a line to follow.
+        let eighths = std.num.max<u64>((heights[i] * (lines * 8).to_f32()).to_u64(), if i == knob { lines * 4 } else { 1 })
+        let color = if i == knob { TEXT } else if i < knob { heat(0.25 + 0.5 * i.to_f32() / w.to_f32()) } else { 0x57303a }
+        for r in 0..lines {
+            let part = std.num.min<u64>(eighths.saturating_sub(r * 8), 8)
+            if part > 0 { let _ = put(mut g, x + i, y - r, 1, EIGHTHS[part], ink(color, GROUND)) }
+        }
+    }
+}
+
+fn draw_list(mut a: App, mut g: terminal.Grid, left: u64, right: u64) {
+    let p = a.place
+    if a.rows.is_empty() {
+        let _ = put(mut g, left, p.list_y, right - left, "No songs match", ink(FAINT, GROUND))
+        return
+    }
+    if p.list_h == 0 { return }
+    // Keep the selected row in sight, with its album if that is right above it.
+    let above = if a.selected > 0 && is_album(a.rows[a.selected - 1]) && p.list_h > 1 { a.selected - 1 } else { a.selected }
+    if above < a.top { a.top = above }
+    if a.selected >= a.top + p.list_h { a.top = a.selected + 1 - p.list_h }
+    a.top = std.num.min(a.top, a.rows.len().saturating_sub(p.list_h))
+    for i in a.top..std.num.min(a.top + p.list_h, a.rows.len()) {
+        let row = a.rows[i]
+        let y = p.list_y + i - a.top
+        if is_album(row) { draw_album(a.library, mut g, left, right, y, (row - ALBUM_ROW).to_u64()) }
+        else { draw_track(a.library, mut g, left, right, y, row.to_u64(), i == a.selected, a.heard == .Some(row.to_u64())) }
+    }
+    if a.rows.len() > p.list_h {
+        let size = std.num.max<u64>(p.list_h * p.list_h / a.rows.len(), 1)
+        let from = a.top * (p.list_h - size) / (a.rows.len() - p.list_h)
+        for i in 0..size { let _ = put(mut g, right + 1, p.list_y + from + i, 1, "▐", ink(LINE, GROUND)) }
+    }
+}
+
+fn draw_album(l: Library, mut g: terminal.Grid, left: u64, right: u64, y: u64, track: u64) {
+    let t = l.tracks[track]
+    let end = if t.year > 0 { put_right(mut g, right, y, "${t.year}", ink(FAINT, GROUND)) - 1 } else { right }
+    let x = put(mut g, left, y, (end - left) / 2, l.get(t.album_artist), bold(BLOOD, GROUND))
+    let _ = put(mut g, x, y, end.saturating_sub(x), "  ${l.get(t.album)}", ink(SOFT, GROUND))
+}
+
+fn draw_track(l: Library, mut g: terminal.Grid, left: u64, right: u64, y: u64, track: u64, selected: bool, heard: bool) {
+    let t = l.tracks[track]
+    let bg = if selected { RAISED } else { GROUND }
+    if selected { terminal.clear_rect(mut g, terminal.rect(left, y, right - left, 1), ink(TEXT, bg)) }
+    let number = ""
+    if t.number > 0 { number.push_u64_pad_start(t.number.to_u64(), 3, std.text.Char(' ')) }
+    let _ = put(mut g, left, y, 4, if heard { "  ▶" } else { number }, ink(if heard { BLOOD } else { FAINT }, bg))
+    let end = put_right(mut g, right - 1, y, clock(t.seconds.to_u64()), ink(FAINT, bg)) - 2
+    let title = if heard { bold(0xff8f86, bg) } else { ink(TEXT, bg) }
+    let x = put(mut g, left + 5, y, end.saturating_sub(left + 5), l.get(t.title), title)
+    if t.artist != t.album_artist && x + 6 < end {
+        let _ = put(mut g, x + 2, y, end - x - 2, l.get(t.artist), ink(FAINT, bg))
+    }
+}
+
+fn draw_foot(a: App, mut g: terminal.Grid, left: u64, right: u64, y: u64) {
+    let p = a.player
+    // The volume, right to left: number, bar, and what is switched on.
+    let x = put_right(mut g, right, y, if p.muted { " mute" } else { " ${p.volume}%" }, ink(SOFT, GROUND))
+    x = x.saturating_sub(10)
+    for i in 0..10 {
+        let on = !p.muted && i * 10 < p.volume
+        let _ = put(mut g, x + i, y, 1, if on { "━" } else { "─" }, ink(if on { heat(0.2 + i.to_f32() * 0.06) } else { LINE }, GROUND))
+    }
+    if p.repeat is .One { x = put_right(mut g, x - 2, y, "repeat one", ink(BLOOD, GROUND)) }
+    if p.repeat is .All { x = put_right(mut g, x - 2, y, "repeat", ink(BLOOD, GROUND)) }
+    if p.shuffled { x = put_right(mut g, x.saturating_sub(2), y, "shuffle", ink(BLOOD, GROUND)) }
+    let room = x.saturating_sub(left + 2)
+    if !p.trouble.is_empty() && !a.typing { let _ = put(mut g, left, y, room, p.trouble, ink(0xff8f86, GROUND)) }
+    else if a.typing || !a.needle.is_empty() {
+        let end = put(mut g, left, y, room, "/${a.needle}", ink(TEXT, GROUND))
+        if a.typing { let _ = put(mut g, end, y, 1, "▏", ink(BLOOD, GROUND)) }
+    } else { let _ = put(mut g, left, y, room, "space pause   ←→ seek   n next   / find   ? keys", ink(FAINT, GROUND)) }
+}
+
+const KEYS: [(str, str); 14] = [
+    ("enter", "play the selected song"), ("space", "pause and go on"), ("n  p", "next, previous"),
+    ("← →", "seek 5 seconds"), ("H L", "seek 30 seconds"), ("- +", "volume"), ("m", "mute"),
+    ("s", "shuffle"), ("r", "repeat all, one, off"), ("/", "find; esc clears it"), ("↑ ↓", "move"),
+    ("c", "go to the song playing"), ("mouse", "click the bar or a song"), ("q", "quit"),
+]
+
+fn draw_help(mut g: terminal.Grid) {
+    let w = std.num.min<u64>(42, g.cols)
+    let h = std.num.min<u64>(KEYS.len() + 2, g.rows)
+    let (x, y) = ((g.cols - w) / 2, (g.rows - h) / 2)
+    let box = terminal.rect(x, y, w, h)
+    terminal.clear_rect(mut g, box, ink(TEXT, RAISED))
+    for i in 0..std.num.min(KEYS.len(), h.saturating_sub(2)) {
+        let (key, what) = KEYS[i]
+        let _ = put(mut g, x + 3, y + 1 + i, 8, key, bold(BLOOD, RAISED))
+        let _ = put(mut g, x + 11, y + 1 + i, w.saturating_sub(13), what, ink(TEXT, RAISED))
+    }
+}

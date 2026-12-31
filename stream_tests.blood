@@ -1,0 +1,94 @@
+namespace pulse
+
+/// Frames of stereo sound that is neither silent nor regular, as the encoder wants it.
+fn some_sound(frames: u64, bits: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let noise: u64 = 1
+    for i in 0..frames {
+        for c in 0..2 {
+            noise = (noise * 48271) % 2147483647
+            let wave = std.f64.sin(i.to_f64() * (0.03 + c.to_f64() * 0.01)) * 0.6
+            let x = (wave * (1i64 << (bits - 1).to_i64()).to_f64()).to_i64() + (noise % 200).to_i64()
+            for k in 0..(bits / 8).to_i64() { out.push((x >> (k * 8)).to_u8()) }
+        }
+    }
+    out
+}
+
+/// What `Stream.read` should give for `pcm`.
+fn wide(pcm: [u8], bits: u8) -> Vec<u8> {
+    let width = (bits / 8).to_u64()
+    let out: Vec<u8> = Vec.filled(pcm.len() / width * 4, 0u8)
+    widen(pcm, width, 32 - bits.to_u32(), mut out)
+    out
+}
+
+fn check_file(bits: u8, rate: u32) needs { std.sys.Fs } fails { std.sys.IoError, flac.Error, NotFlac } {
+    let frames: u64 = 100_003
+    let pcm = some_sound(frames, bits)
+    let path = "music/a.flac"
+    std.sys.Fs.make_dir_all("music")?
+    std.sys.Fs.write(path, flac.encode(flac.Format { sample_rate: rate, channels: 2, bits_per_sample: bits }, pcm)?)?
+    let want = wide(pcm, bits)
+    let s = Stream.open(path)?
+    defer s.close()
+    let got: Vec<u8> = Vec.filled(want.len() + 800, 0u8)
+    assert s.read(mut got, 0)? == want.len()
+    assert std.bytes.eq(got.view_of()[0..want.len()], want)
+    assert s.lost == 0
+    for at in [0u64, 1, 4095, 4096, 50_000, 99_999, 100_002, 12_345, 100_003] {
+        s.seek(at)?
+        let part: Vec<u8> = Vec.filled(8000, 0u8)
+        let n = s.read(mut part, 0)?
+        assert n == std.num.min<u64>(8000, (frames - at) * 8)
+        assert std.bytes.eq(part.view_of()[0..n], want.view_of()[at * 8..at * 8 + n])
+    }
+}
+
+test "a 16-bit file plays back exactly, from any sample" { provide { std.sys.MemFs } { check_file(16, 44_100)? } }
+test "a 24-bit file plays back exactly, from any sample" { provide { std.sys.MemFs } { check_file(24, 96_000)? } }
+
+test "a damaged frame is skipped" {
+    provide { std.sys.MemFs } {
+        let file = flac.encode(flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 }, some_sound(40_960, 16))?
+        // The middle of the sixth of ten frames.
+        let hit = file.len() * 11 / 20
+        for i in hit..hit + 50 { file[i] = 0x55 }
+        let path = "music/a.flac"
+        std.sys.Fs.make_dir_all("music")?
+        std.sys.Fs.write(path, file)?
+        let s = Stream.open(path)?
+        defer s.close()
+        let got: Vec<u8> = Vec.filled(40_960 * 8, 0u8)
+        assert s.read(mut got, 0)? == 36_864 * 8
+        assert s.lost >= 1
+    }
+}
+
+test "a file that is not FLAC is refused" {
+    provide { std.sys.MemFs } {
+        let path = "music/a.flac"
+        std.sys.Fs.make_dir_all("music")?
+        std.sys.Fs.write(path, b"this is just some text, and long enough to look at")?
+        let l = Library.new()
+        l.scan("music")?
+        assert l.tracks.len() == 0
+        assert l.bad == 1
+    }
+}
+
+test "tags are read, and cut-off ones do no harm" {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(1)
+    d.push_str("x")
+    d.push_u32_le(4)
+    for s in ["TITLE=Tea\u{1b}[2J", "Artist=A", "ARTIST=B", "tracknumber=3/12"] {
+        d.push_u32_le(s.len().to_u32())
+        d.push_str(s)
+    }
+    let t = read_tags(d)
+    assert t.title == "Tea [2J"
+    assert t.artist == "A, B"
+    assert t.number == 3
+    for n in 0..d.len() { let _ = read_tags(d.view_range(0, n)) }
+}

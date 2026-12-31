@@ -1,0 +1,65 @@
+namespace pulse
+
+/// Plays the whole order into blocks, without a device: what would be heard.
+fn render(mut p: Player, l: Library, rate: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    // `fill` only looks at the format; nothing is handed to this device.
+    p.device = Device { rate, channels: 2, frames: rate.to_u64() / BLOCKS_PER_SECOND }
+    p.device.h = 1
+    p.starting = true
+    if !p.open_from(l, 0, false) { return out }
+    while p.stream_layout() is .Some(_) {
+        p.fill(l)?
+        out.push_bytes(p.block)
+        p.device.written += 1
+    }
+    out
+}
+
+fn finish(move p: Player) needs { std.sys.Fs } {
+    let Player { stream, .. } = move p
+    if move stream is .Some(s) { s.close() }
+}
+
+test "songs follow each other without a gap" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("music")?
+        let whole = some_sound(70_001, 16)
+        let format = flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 }
+        let cut: u64 = 30_123 * 4
+        std.sys.Fs.write("music/1.flac", flac.encode(format, whole.view_of()[0..cut])?)?
+        std.sys.Fs.write("music/2.flac", flac.encode(format, whole.view_of()[cut..])?)?
+        let l = Library.new()
+        l.scan("music")?
+        l.sort()
+        let p = Player {}
+        defer finish(move p)
+        p.arrange(l.tracks.len(), 1)
+        let heard = render(mut p, l, 44_100)?
+        let want = wide(whole, 16)
+        assert heard.len() >= want.len()
+        assert std.bytes.eq(heard.view_of()[0..want.len()], want)
+        assert p.segments.len() == 2
+        assert p.segments[1].frame == 30_123
+        assert p.segments[1].track == 1
+    }
+}
+
+test "shuffle plays every song once, the current one first" (seed: u64) {
+    let p = Player {}
+    p.arrange(50, 1)
+    p.at = 17
+    p.shuffled = true
+    p.arrange(50, seed + 5)
+    assert p.order[0] == 17
+    let seen: Set<u32> = Set.new()
+    for x in p.order { let _ = seen.insert(x) }
+    assert seen.len() == 50
+    p.shuffled = false
+    p.at = 3
+    let now = p.order[3]
+    p.arrange(50, 1)
+    assert p.at == now.to_u64()
+    assert p.stream is .None
+    provide { std.sys.MemFs } { finish(move p) }
+}

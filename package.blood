@@ -1,0 +1,17 @@
+/// `pulse`: a FLAC player for the terminal.
+Package {
+    name: "pulse"
+    version: "0.2.0"
+    entry: "pulse.main"
+    ffi: Ffi {
+        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory"]
+        windows: Link { libs: ["winmm", "libvcruntime"] }
+    }
+    deps: [
+        Dep { name: "flac", source: .Blood }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

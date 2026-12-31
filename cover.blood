@@ -1,0 +1,131 @@
+/// Cover art. Only a small square of it is ever kept: a JPEG is decoded at an eighth of its size or so,
+/// and what comes out is averaged down and dropped.
+namespace pulse
+
+/// The side of the square, in pixels. A tall terminal shows about half as many.
+const COVER_SIDE: u64 = 64
+/// Larger files than this are not covers but trouble.
+const COVER_FILE_MAX: u64 = 12_000_000
+/// JPEGs shrink while they are decoded; other pictures take 4 bytes a pixel for a moment.
+const JPEG_PIXELS_MAX: u64 = 40_000_000
+const OTHER_PIXELS_MAX: u64 = 4_000_000
+const COVER_NAMES: [str; 6] = ["cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png", "front.png"]
+
+pub struct Cover {
+    /// `COVER_SIDE` rows of 0xRRGGBB, or empty if there is no cover.
+    pixels: Vec<u32> = []
+    /// Whose cover it is, so that the next song of the album does not read it again.
+    of: Option<Track> = .None
+}
+
+pub fn Cover.load(mut c: Cover, l: Library, track: u64) needs { std.sys.Fs } {
+    let t = l.tracks[track]
+    if c.of is .Some(o) { if o.dir == t.dir && o.album == t.album { return } }
+    c.of = .Some(t)
+    c.pixels = []
+    let buf = std.bytes.Bytes.new()
+    let found = try { read_picture(l.path(track), mut buf)? } catch { std.sys.IoError { .. } | NotFlac {} => false }
+    if found { c.pixels = shrink(buf) }
+    if !c.pixels.is_empty() { return }
+    for name in COVER_NAMES {
+        let read = try {
+            let file = std.sys.Fs.read_regular_bounded(std.path.join(l.get(t.dir), name), COVER_FILE_MAX)?
+            c.pixels = shrink(file)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if read && !c.pixels.is_empty() { return }
+    }
+}
+
+/// Reads the picture in a FLAC file into `buf`; false if there is none.
+fn read_picture(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, NotFlac } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = read_layout(fd, mut buf)?
+    if f.picture_len < 32 || f.picture_len > COVER_FILE_MAX { return false }
+    fetch(fd, f.picture_at, f.picture_len, mut buf)?
+    let start = picture_start(buf) ?? return false
+    buf.consume(start)
+    true
+}
+
+/// Where the image starts in a picture block: after its kind, type, description, sizes and length.
+fn picture_start(d: [u8]) -> Option<u64> {
+    let at: u64 = 4
+    for _ in 0..2 {
+        if at + 4 > d.len() { return .None }
+        at += 4 + std.bytes.load_u32_be(d, at).to_u64()
+    }
+    at += 20
+    if at < d.len() { .Some(at) } else { .None }
+}
+
+/// Decodes a picture to a square of `COVER_SIDE`, cut from its middle; empty if it cannot be read.
+fn shrink(d: [u8]) -> Vec<u32> {
+    let limit = if d.len() > 2 && d[0] == 0xff && d[1] == 0xd8 { JPEG_PIXELS_MAX } else { OTHER_PIXELS_MAX }
+    let caps = image.Caps { max_pixels: limit, ..image.Caps.default() }
+    let .Some(head) = image.probe(d, caps) else { return [] }
+    let short = std.num.min(head.w, head.h).to_u64()
+    let decoded = try {
+        Option.Some(if head.format is .Jpeg {
+            let scale: u64 = 1
+            while scale < 8 && short * scale / 8 < COVER_SIDE { scale *= 2 }
+            image.jpeg_decode(d, caps, scale.to_u32())?
+        } else { image.decode(d, caps)? })
+    } catch { _ => .None }
+    let .Some(img) = decoded else { return [] }
+    average(img.pixels, img.w.to_u64(), img.h.to_u64(), COVER_SIDE)
+}
+
+/// The middle square of an RGBA picture as `side` by `side` pixels, each the average of what it covers.
+fn average(rgba: [u8], w: u64, h: u64, side: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let square = std.num.min(w, h)
+    if square == 0 { return out }
+    let (x0, y0) = ((w - square) / 2, (h - square) / 2)
+    for y in 0..side {
+        let top = y * square / side
+        let bottom = std.num.max((y + 1) * square / side, top + 1)
+        for x in 0..side {
+            let left = x * square / side
+            let right = std.num.max((x + 1) * square / side, left + 1)
+            let (r, g, b) = (0u64, 0u64, 0u64)
+            for j in top..bottom {
+                for i in left..right {
+                    let at = ((y0 + j) * w + x0 + i) * 4
+                    r += rgba[at].to_u64()
+                    g += rgba[at + 1].to_u64()
+                    b += rgba[at + 2].to_u64()
+                }
+            }
+            let n = (bottom - top) * (right - left)
+            out.push(((r / n) << 16 | (g / n) << 8 | (b / n)).to_u32())
+        }
+    }
+    out
+}
+
+/// The cover at `side` by `side` pixels.
+pub fn Cover.sized(c: Cover, side: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for y in 0..side {
+        let top = y * COVER_SIDE / side
+        let bottom = std.num.max((y + 1) * COVER_SIDE / side, top + 1)
+        for x in 0..side {
+            let left = x * COVER_SIDE / side
+            let right = std.num.max((x + 1) * COVER_SIDE / side, left + 1)
+            let (r, g, b) = (0u32, 0u32, 0u32)
+            for j in top..bottom {
+                for i in left..right {
+                    let p = c.pixels[j * COVER_SIDE + i]
+                    r += p >> 16
+                    g += (p >> 8) & 255
+                    b += p & 255
+                }
+            }
+            let n = ((bottom - top) * (right - left)).to_u32()
+            out.push((r / n) << 16 | (g / n) << 8 | (b / n))
+        }
+    }
+    out
+}

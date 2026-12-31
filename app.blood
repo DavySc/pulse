@@ -1,0 +1,199 @@
+/// What the keys and the mouse do. Knows nothing of how it looks, but for where things are on the screen.
+namespace pulse
+
+/// Marks a row that names an album; the rest of the row is its first track.
+const ALBUM_ROW: u32 = 0x8000_0000
+
+pub linear struct App {
+    library: Library
+    player: Player
+    spectrum: Spectrum
+    cover: Cover = Cover {}
+    waveform: Waveform = Waveform {}
+    /// The list as shown: tracks, and a row above each album.
+    rows: Vec<u32> = []
+    selected: u64 = 0
+    top: u64 = 0
+    /// What the list is narrowed to, and whether it is being typed.
+    needle: str = ""
+    typing: bool = false
+    help: bool = false
+    quit: bool = false
+    /// The track heard at the last look, to see it change.
+    heard: Option<u64> = .None
+    /// Where `draw` put things, for the mouse.
+    place: Place = Place {}
+}
+
+@derive(Copy)
+struct Place { list_y: u64 = 0, list_h: u64 = 0, bar_x: u64 = 0, bar_y: u64 = 0, bar_w: u64 = 0, bar_h: u64 = 0, bars: u64 = 0 }
+
+fn is_album(row: u32) -> bool { row >= ALBUM_ROW }
+
+pub fn App.new(move library: Library) -> App {
+    let a = App { library: move library, player: Player {}, spectrum: Spectrum.new() }
+    a.player.arrange(a.library.tracks.len(), 1)
+    a.narrow()
+    a
+}
+
+pub fn App.close(move a: App) needs { std.sys.Fs, WaveOut } {
+    let App { player, waveform, .. } = move a
+    player.close()
+    waveform.close()
+}
+
+/// The track in the selected row.
+fn App.selected_track(a: App) -> Option<u64> {
+    if a.selected < a.rows.len() { .Some((a.rows[a.selected] & (ALBUM_ROW - 1)).to_u64()) } else { .None }
+}
+
+fn App.select_track(mut a: App, track: u64) {
+    a.selected = a.rows.find_index({ r => r.to_u64() == track }) ?? a.selected
+}
+
+/// Lists the tracks that match, and keeps the selection where it was if it is still there.
+fn App.narrow(mut a: App) {
+    let was = a.selected_track()
+    a.rows.clear()
+    let shown: Option<Track> = .None
+    for i in 0..a.library.tracks.len() {
+        if !a.needle.is_empty() && !a.library.matches(i, a.needle) { continue }
+        let t = a.library.tracks[i]
+        let same = if shown is .Some(p) { same_album(p, t) } else { false }
+        if !same { a.rows.push(i.to_u32() | ALBUM_ROW) }
+        a.rows.push(i.to_u32())
+        shown = .Some(t)
+    }
+    a.selected = 0
+    a.top = 0
+    if was is .Some(track) { a.select_track(track) }
+    a.move_by(0)
+}
+
+/// Moves the selection, over the album rows.
+fn App.move_by(mut a: App, by: i64) {
+    if a.rows.is_empty() { return }
+    let last = a.rows.len() - 1
+    let to = std.num.clamp(a.selected.to_i64() + by, 0, last.to_i64()).to_u64()
+    if is_album(a.rows[to]) {
+        // There is always a track below an album row, and above it too unless it is the first.
+        to = if by < 0 && to > 0 { to - 1 } else { to + 1 }
+    }
+    a.selected = to
+}
+
+fn App.play_selected(mut a: App) needs { std.sys.Fs, WaveOut } {
+    if a.selected_track() is .Some(t) { a.player.play(a.library, t) }
+}
+
+fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, WaveOut } {
+    let .Some((track, sample)) = a.player.now() else { return }
+    let now = (sample / a.library.tracks[track].rate.to_u64()).to_i64()
+    a.player.seek(a.library, std.num.max(now + seconds, 0).to_u64())
+}
+
+/// Keeps the music going, and the selection on the song that plays if it was on the one before.
+pub fn App.tick(mut a: App) needs { std.sys.Fs, WaveOut } {
+    a.player.pump(a.library)
+    let now: Option<u64> = if a.player.now() is .Some((track, _)) { .Some(track) } else { .None }
+    if now != a.heard {
+        if now is .Some(track) {
+            if a.heard is .None || a.heard == a.selected_track() { a.select_track(track) }
+            a.cover.load(a.library, track)
+            a.waveform.start(a.library.path(track))
+        }
+        a.heard = now
+    }
+    a.waveform.step(WAVE_BUDGET_NS)
+}
+
+pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, WaveOut } {
+    if ctrl {
+        if code == 'c' { a.quit = true }
+        return
+    }
+    if a.help {
+        a.help = false
+        return
+    }
+    let page = std.num.max<u64>(a.place.list_h, 2).to_i64() - 1
+    if code == terminal.KEY_UP { a.move_by(-1) }
+    else if code == terminal.KEY_DOWN { a.move_by(1) }
+    else if code == terminal.KEY_PAGE_UP { a.move_by(-page) }
+    else if code == terminal.KEY_PAGE_DOWN { a.move_by(page) }
+    else if code == terminal.KEY_HOME { a.move_by(-a.rows.len().to_i64()) }
+    else if code == terminal.KEY_END { a.move_by(a.rows.len().to_i64()) }
+    else if code == terminal.KEY_LEFT { a.seek_by(-5) }
+    else if code == terminal.KEY_RIGHT { a.seek_by(5) }
+    else if code == terminal.KEY_ENTER {
+        a.typing = false
+        a.play_selected()
+    } else if code == terminal.KEY_ESCAPE {
+        a.typing = false
+        if !a.needle.is_empty() {
+            a.needle = ""
+            a.narrow()
+        }
+    } else if a.typing { a.type_key(code) } else { a.command(code) }
+}
+
+fn App.type_key(mut a: App, code: u32) {
+    if code == terminal.KEY_BACKSPACE {
+        if a.needle.is_empty() {
+            a.typing = false
+            return
+        }
+        a.needle = a.needle[0..a.needle.floor_char_boundary(a.needle.len() - 1)].clone()
+    } else if code >= 32 && code != 127 && (code < 0xe000 || code >= 0xf900) && a.needle.len() < 60 {
+        a.needle.push_char(std.text.Char(code))
+    } else { return }
+    a.narrow()
+}
+
+fn App.command(mut a: App, code: u32) needs { std.sys.Fs, WaveOut } {
+    match code {
+        'q' => a.quit = true,
+        '?' => a.help = true,
+        '/' => a.typing = true,
+        ' ' => if a.player.state is .Stopped { a.play_selected() } else { a.player.toggle_pause() },
+        'j' => a.move_by(1),
+        'k' => a.move_by(-1),
+        'g' => a.move_by(-a.rows.len().to_i64()),
+        'G' => a.move_by(a.rows.len().to_i64()),
+        'h' => a.seek_by(-5),
+        'l' => a.seek_by(5),
+        'H' => a.seek_by(-30),
+        'L' => a.seek_by(30),
+        'n' => a.player.next(a.library),
+        'p' => a.player.previous(a.library),
+        '+' | '=' => a.player.set_volume(a.player.volume + 5, false),
+        '-' | '_' => a.player.set_volume(a.player.volume.saturating_sub(5), false),
+        'm' => a.player.set_volume(a.player.volume, !a.player.muted),
+        's' => {
+            a.player.shuffled = !a.player.shuffled
+            a.player.arrange(a.library.tracks.len(), std.perf.now_ns())
+        },
+        'r' => a.player.repeat = match a.player.repeat { .Off => .All, .All => .One, .One => .Off },
+        // To the song that plays.
+        'c' => if a.heard is .Some(track) { a.select_track(track) },
+        _ => (),
+    }
+}
+
+pub fn App.mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) needs { std.sys.Fs, WaveOut } {
+    if kind == terminal.MOUSE_SCROLL_UP { return a.move_by(-3) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { return a.move_by(3) }
+    if kind != terminal.MOUSE_PRESS || button != 0 { return }
+    let p = a.place
+    if row >= p.bar_y && row < p.bar_y + p.bar_h && col >= p.bar_x && col < p.bar_x + p.bar_w {
+        if a.heard is .Some(track) {
+            a.player.seek(a.library, a.library.tracks[track].seconds.to_u64() * (col - p.bar_x) / p.bar_w)
+        }
+    } else if row >= p.list_y && row < p.list_y + p.list_h {
+        let r = a.top + row - p.list_y
+        if r >= a.rows.len() || is_album(a.rows[r]) { return }
+        // The first click selects, the second plays.
+        if r == a.selected { a.play_selected() } else { a.selected = r }
+    }
+}

@@ -1,0 +1,52 @@
+# pulse
+
+A FLAC player for the terminal, written in Blood. For 64-bit Windows 10 and 11: sound goes out through `winmm`.
+
+## Install
+
+1. Copy `pulse-VERSION-windows-x64.zip` to the computer and extract all of it.
+2. Double-click `install.cmd`. If Windows warns that it does not know the file, choose More info, Run anyway.
+3. Start pulse from the Start menu, or open a new terminal and type `pulse`.
+
+It needs no administrator and nothing else installed. It goes to `%LOCALAPPDATA%\Programs\pulse`; run
+`uninstall.cmd` there to remove it. To update, install the newer zip over it. `pulse.exe` also works alone,
+from anywhere.
+
+```sh
+pulse                          # your Music folder
+pulse ALBUM_FOLDER song.flac
+```
+
+| Key | |
+|---|---|
+| enter, space | play the selected song, pause |
+| n p | next, previous |
+| ← → or h l, H L | seek 5 seconds, 30 seconds |
+| - + m | volume, mute |
+| s, r | shuffle; repeat all, one, off |
+| / | find in titles, artists and albums; esc clears it |
+| c | go to the song that plays |
+| ? q | keys, quit |
+
+The mouse works too: click the bar to seek, click a song twice to play it.
+
+## Where the memory goes
+
+A song is never loaded. `stream.blood` keeps a window of 64 KB on the file (more for very large blocks) and
+one decoded block; `device.blood` keeps 0.4 s of sound, which the spectrum reads back instead of keeping a
+copy. All names in the library share one pool of text. Of
+a cover only 64 by 64 pixels are kept (`cover.blood`), and of the waveform 256 numbers (`waveform.blood`).
+
+## Build
+
+`blood build pulse.main -o pulse.exe` makes the program for the processor it is built on. `dist.ps1` makes the
+zip, with a program that also starts on older ones.
+
+## The files
+
+- `stream.blood`: finds frames, decodes, seeks to an exact sample, skips damage
+- `library.blood`: tags, folders, order
+- `device.blood`: the sound card
+- `player.blood`: the queue, and songs that follow each other without a gap
+- `cover.blood`, `waveform.blood`: the picture, and the shape of the song in the seek bar
+- `spectrum.blood`, `app.blood`, `view.blood`, `main.blood`: the bars, the keys, the looks, the start

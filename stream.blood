@@ -1,0 +1,327 @@
+/// A FLAC file read as a stream: a small window over the file, one decoded block, nothing else.
+/// `flac.Decoder` decodes one frame at a time but wants its exact bytes, and a FLAC frame does not
+/// say how long it is. So a frame ends where the next valid header, with the right number, starts.
+namespace pulse
+
+/// The least a window holds. It grows only for files with very large blocks.
+const WINDOW: u64 = 65_536
+/// The most of a tag block that is read. Embedded lyrics can be long; what we show is not.
+const TAGS_MAX: u64 = 262_144
+/// The longest frame header: sync and codes 4, number 7, block size 2, rate 2, CRC 1.
+const HEAD_MAX: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub struct NotFlac {}
+
+/// Where the parts of a FLAC file are, and what STREAMINFO says about the sound.
+@derive(Copy)
+pub struct Layout {
+    rate: u32
+    channels: u8
+    bits: u8
+    min_block: u64
+    max_block: u64
+    /// Samples per channel, 0 if unknown.
+    total: u64
+    info: [u8; 34]
+    /// Offset and length of the tag block; the length is 0 if there is none.
+    tags_at: u64
+    tags_len: u64
+    /// The same for the picture block: the front cover, or else the first picture.
+    picture_at: u64
+    picture_len: u64
+    /// Offset of the first frame.
+    first: u64
+}
+
+/// Replaces `buf` with up to `len` bytes at `at`.
+fn fetch(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    buf.clear()
+    let _ = std.sys.Fs.read_at(fd, at, len, mut buf)?
+}
+
+/// Walks the metadata blocks. Pictures and padding are stepped over; only where the cover is gets noted.
+fn read_layout(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Layout needs { std.sys.Fs } fails { std.sys.IoError, NotFlac } {
+    fetch(fd, 0, 10, mut buf)?
+    let at: u64 = 0
+    if buf.len() == 10 && std.bytes.eq(buf.view_range(0, 3), b"ID3") {
+        // An ID3v2 tag in front, which FLAC does not have but some programs write.
+        for i in 6..10 { at = (at << 7) | (buf.byte(i) & 127).to_u64() }
+        at += 10
+    }
+    fetch(fd, at, 42, mut buf)?
+    if buf.len() < 42 || !std.bytes.eq(buf.view_range(0, 4), b"fLaC") || (buf.byte(4) & 127) != 0 { fail NotFlac {} }
+    let d = buf.view_of()
+    let word = std.bytes.load_u64_be(d, 18)
+    let l = Layout {
+        rate: (word >> 44).to_u32()
+        channels: (((word >> 41) & 7) + 1).to_u8()
+        bits: (((word >> 36) & 31) + 1).to_u8()
+        min_block: std.bytes.load_u16_be(d, 8).to_u64()
+        max_block: std.bytes.load_u16_be(d, 10).to_u64()
+        total: word & ((1u64 << 36) - 1)
+        info: [0u8; 34]
+        tags_at: 0
+        tags_len: 0
+        picture_at: 0
+        picture_len: 0
+        first: 0
+    }
+    for i in 0..34 { l.info[i] = d[8 + i] }
+    if l.rate == 0 || l.max_block == 0 { fail NotFlac {} }
+    let last = d[4] >= 128
+    at += 42
+    while !last {
+        // The four bytes after a block's header say what kind of picture it is, if it is one.
+        fetch(fd, at, 8, mut buf)?
+        if buf.len() < 4 { fail NotFlac {} }
+        let kind = buf.byte(0) & 127
+        let len = std.bytes.load_u24_be(buf, 1).to_u64()
+        last = buf.byte(0) >= 128
+        at += 4
+        if kind == 4 {
+            l.tags_at = at
+            l.tags_len = len
+        } else if kind == 6 && buf.len() == 8 {
+            if l.picture_len == 0 || std.bytes.load_u32_be(buf, 4) == 3 {
+                l.picture_at = at
+                l.picture_len = len
+            }
+        }
+        at += len
+    }
+    l.first = at
+    l
+}
+
+@derive(Copy)
+struct Head {
+    /// The first sample of the frame.
+    sample: u64
+    /// Samples per channel.
+    block: u64
+    /// Bytes the header takes.
+    len: u64
+}
+
+fn crc8(d: [u8]) -> u8 {
+    let crc = 0u8
+    for b in d {
+        crc ^= b
+        for _ in 0..8 { crc = if crc >= 128 { (crc << 1) ^ 7 } else { crc << 1 } }
+    }
+    crc
+}
+
+/// Reads the frame header at the start of `d`, if there is a valid one that fits this file.
+@overflow(wrap)
+fn read_head(d: [u8], l: Layout) -> Option<Head> {
+    if d.len() < 6 || d[0] != 0xff || (d[1] & 0xfe) != 0xf8 { return .None }
+    let size_code = (d[2] >> 4).to_u64()
+    let rate_code = d[2] & 15
+    let layout = d[3] >> 4
+    let depth = (d[3] >> 1) & 7
+    if size_code == 0 || rate_code == 15 || layout > 10 || depth == 3 || (d[3] & 1) != 0 { return .None }
+    if (if layout < 8 { layout + 1 } else { 2u8 }) != l.channels { return .None }
+    // The number is coded like UTF-8, but up to 7 bytes long.
+    let extra: u64 = 0
+    let number = d[4].to_u64()
+    if number >= 128 {
+        extra = (255u64 ^ number).leading_zeros() - 57
+        if extra < 1 || extra > 6 { return .None }
+        number = number & ((1u64 << (6 - extra)) - 1)
+    }
+    let at: u64 = 5 + extra
+    let tail: u64 = (if size_code == 6 { 1u64 } else if size_code == 7 { 2u64 } else { 0u64 })
+        + (if rate_code == 12 { 1u64 } else if rate_code > 12 { 2u64 } else { 0u64 })
+    if d.len() < at + tail + 1 { return .None }
+    for i in 5..at {
+        if (d[i] & 192) != 128 { return .None }
+        number = (number << 6) | (d[i] & 63).to_u64()
+    }
+    let block = if size_code == 1 { 192u64 }
+        else if size_code < 6 { 144u64 << size_code }
+        else if size_code == 6 { d[at].to_u64() + 1 }
+        else if size_code == 7 { std.bytes.load_u16_be(d, at).to_u64() + 1 }
+        else { 1u64 << size_code }
+    let len = at + tail + 1
+    if block > l.max_block || crc8(d[0..len - 1]) != d[len - 1] { return .None }
+    // Files from before 2007 count samples without saying so when their blocks vary in size.
+    let in_samples = (d[1] & 1) != 0 || l.min_block != l.max_block
+    .Some(Head { sample: if in_samples { number } else { number * l.max_block }, block, len })
+}
+
+pub linear struct Stream {
+    fd: std.os.Fd
+    decoder: flac.Decoder
+    layout: Layout
+    /// The end of the last frame.
+    size: u64
+    window: std.bytes.Bytes
+    window_max: u64
+    /// The file offset of the window's first byte.
+    at: u64
+    /// Where in the window the next frame starts.
+    pos: u64
+    /// The decoded block, and how much of it has been taken.
+    pcm: Vec<u8> = []
+    taken: u64 = 0
+    /// Frames that were too damaged to play.
+    lost: u64 = 0
+}
+
+/// The bytes one sample takes in `pcm`.
+fn Stream.width(s: Stream) -> u64 { (s.layout.bits.to_u64() + 7) / 8 }
+/// The bytes one sample of every channel takes in `pcm`.
+fn Stream.stride(s: Stream) -> u64 { s.width() * s.layout.channels.to_u64() }
+
+pub fn Stream.close(move s: Stream) needs { std.sys.Fs } {
+    let Stream { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn Stream.open(path: str) -> Stream needs { std.sys.Fs } fails { std.sys.IoError, NotFlac } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let window = std.bytes.Bytes.new()
+    let layout = read_layout(fd, mut window)?
+    let decoder = flac.Decoder.from_streaminfo(layout.info) catch { _ => fail NotFlac {} }
+    let size = std.sys.Fs.size(fd)?
+    if size >= layout.first + 128 {
+        // An ID3v1 tag at the end is not sound.
+        fetch(fd, size - 128, 3, mut window)?
+        if std.bytes.eq(window, b"TAG") { size -= 128 }
+    }
+    window.clear()
+    // A frame is at most a little larger than its samples; the window must hold one and the next header.
+    let window_max = std.num.max(WINDOW, 2 * (decoder.max_frame_bytes() + 1024))
+    Stream { fd: move fd, decoder: move decoder, layout, size, window: move window, window_max, at: layout.first, pos: 0 }
+}
+
+/// Makes the window start at the next frame and be as full as it gets.
+fn Stream.refill(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.window.consume(s.pos)
+    s.at += s.pos
+    s.pos = 0
+    let end = s.at + s.window.len()
+    let want = std.num.min(s.window_max - s.window.len(), s.size.saturating_sub(end))
+    if want > 0 { let _ = std.sys.Fs.read_at(s.fd, end, want, mut s.window)? }
+}
+
+/// The next frame header in the window at or after `from`; with `sample`, only one for that sample.
+fn Stream.find_head(s: Stream, from: u64, sample: Option<u64>) -> Option<(u64, Head)> {
+    let d = s.window.view_of()
+    let i = from
+    while i < d.len() {
+        i = std.bytes.find_byte(d, i, d.len(), 0xff)
+        if i == d.len() { break }
+        if read_head(d[i..std.num.min(i + HEAD_MAX, d.len())], s.layout) is .Some(h) {
+            if sample is .None || sample == .Some(h.sample) { return .Some((i, h)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decodes the next frame into `pcm` and says which sample it starts with; `None` at the end.
+/// A damaged frame is skipped, so the song goes on after it.
+fn Stream.next_frame(mut s: Stream) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.taken = 0
+    while true {
+        if s.window.len() - s.pos < s.window_max / 2 { s.refill()? }
+        let whole = s.at + s.window.len() >= s.size
+        let .Some((start, h)) = s.find_head(s.pos, .None) else {
+            s.pcm.clear()
+            if whole || s.window.len() < HEAD_MAX { return .None }
+            s.pos = s.window.len() - HEAD_MAX
+            continue
+        }
+        if start > s.pos {
+            s.pos = start
+            if !whole { s.refill()? }
+        }
+        let from = s.pos + h.len
+        let end: u64 = 0
+        let good = false
+        loop {
+            // Sound can look like a header, so if a frame does not decode, try the next place it may end.
+            let next = s.find_head(from, .Some(h.sample + h.block))
+            end = if next is .Some((at, _)) { at } else { s.window.len() }
+            good = try {
+                let _ = s.decoder.decode_frame_into(s.window.view_range(s.pos, end), mut s.pcm)?
+                true
+            } catch { _ => false }
+            if good || next is .None { break }
+            from = end + 1
+        }
+        if good {
+            s.pos = end
+            return .Some(h.sample)
+        }
+        s.lost += 1
+        s.pos += h.len
+    }
+    .None
+}
+
+/// Moves to exactly `sample`, by halving the file until what is left fits the window.
+pub fn Stream.seek(mut s: Stream, sample: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = if s.layout.total > 0 { std.num.min(sample, s.layout.total) } else { sample }
+    let lo = s.layout.first
+    let hi = s.size
+    let lo_sample: u64 = 0
+    while hi - lo > WINDOW / 2 {
+        let mid = lo + (hi - lo) / 2
+        fetch(s.fd, mid, s.window_max, mut s.window)?
+        match s.find_head(0, .None) {
+            .Some((i, h)) if h.sample <= target && h.sample >= lo_sample && mid + i < hi => {
+                lo = mid + i
+                lo_sample = h.sample
+            },
+            _ => hi = mid,
+        }
+    }
+    s.window.clear()
+    s.at = lo
+    s.pos = 0
+    while true {
+        let .Some(first) = s.next_frame()? else { return }
+        let n = s.pcm.len() / s.stride()
+        if first + n > target {
+            s.taken = target.saturating_sub(first) * s.stride()
+            return
+        }
+    }
+}
+
+/// Fills `out` with 32-bit samples from `from` on, and says where it stopped: `out.len()`, or less at the
+/// end of the file. The sound is only shifted up, so nothing is lost.
+pub fn Stream.read(mut s: Stream, mut out: [u8], from: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let width = s.width()
+    let at = from
+    while at < out.len() {
+        if s.taken >= s.pcm.len() {
+            if s.next_frame()? is .None { break }
+        }
+        let n = std.num.min((s.pcm.len() - s.taken) / width, (out.len() - at) / 4)
+        widen(s.pcm.view_of()[s.taken..s.taken + n * width], width, 32 - s.layout.bits.to_u32(), mut out[at..at + n * 4])
+        s.taken += n * width
+        at += n * 4
+    }
+    at
+}
+
+/// Turns little-endian samples of `width` bytes into 32-bit ones, shifted up by `shift`.
+@overflow(wrap)
+fn widen(src: [u8], width: u64, shift: u32, mut out: [u8]) {
+    let n = out.len() / 4
+    if width == 2 {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, std.bytes.load_u16_le(src, i * 2).to_u32() << shift) }
+    } else if width == 3 {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, std.bytes.load_u24_le(src, i * 3) << shift) }
+    } else if width == 4 {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, std.bytes.load_u32_le(src, i * 4) << shift) }
+    } else {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, src[i].to_u32() << shift) }
+    }
+}

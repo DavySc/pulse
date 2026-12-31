@@ -1,0 +1,208 @@
+/// The songs. All their text sits in one pool and a track is a handful of spans into it, so a large
+/// library takes little: a path or name that repeats from one track to the next is stored once.
+namespace pulse
+
+@derive(Copy)
+pub struct Track {
+    dir: std.ffi.TextSpan
+    file: std.ffi.TextSpan
+    title: std.ffi.TextSpan
+    artist: std.ffi.TextSpan
+    /// Who the album is by, which for a collection is not who the track is by.
+    album_artist: std.ffi.TextSpan
+    album: std.ffi.TextSpan
+    year: u16
+    disc: u16
+    number: u16
+    channels: u8
+    bits: u8
+    rate: u32
+    seconds: u32
+}
+
+pub struct Library {
+    text: std.ffi.StringPool
+    tracks: Vec<Track> = []
+    seconds: u64 = 0
+    /// Files that are named .flac but are not, or cannot be read.
+    bad: u64 = 0
+    /// The scratch the metadata is read into.
+    buf: std.bytes.Bytes
+}
+
+pub fn Library.new() -> Library { Library { text: std.ffi.StringPool.new(), buf: std.bytes.Bytes.new() } }
+
+pub fn Library.get(l: Library, s: std.ffi.TextSpan) -> str { l.text.get(s) }
+
+/// The index of the album's first track and of the first track after it.
+fn same_album(a: Track, b: Track) -> bool { a.album == b.album && a.album_artist == b.album_artist }
+
+/// Stores `s`, or finds it if the last track had the same.
+fn Library.keep(mut l: Library, s: str, last: Option<std.ffi.TextSpan>) -> std.ffi.TextSpan {
+    if last is .Some(p) && l.text.get(p) == s { return p }
+    l.text.push(s)
+}
+
+/// The number a tag starts with: 3 for "3/12", 1998 for "1998-05-01".
+fn leading_number(s: str) -> u16 {
+    let n: u64 = 0
+    let d: [u8] = s
+    for b in d {
+        if b < '0' || b > '9' || n > 6000 { break }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    std.num.min<u64>(n, 65_535).to_u16()
+}
+
+struct Tags { title: str = "", artist: str = "", album_artist: str = "", album: str = "", year: u16 = 0, disc: u16 = 0, number: u16 = 0 }
+
+/// Reads a Vorbis comment block, as far as it is whole.
+fn read_tags(d: [u8]) -> Tags {
+    let t = Tags {}
+    if d.len() < 8 { return t }
+    let at = 4 + std.bytes.load_u32_le(d, 0).to_u64()
+    if at + 4 > d.len() { return t }
+    let n = std.bytes.load_u32_le(d, at).to_u64()
+    at += 4
+    for _ in 0..n {
+        if at + 4 > d.len() { break }
+        let len = std.bytes.load_u32_le(d, at).to_u64()
+        at += 4
+        if len > d.len() - at { break }
+        let field = d[at..at + len]
+        at += len
+        let eq = std.bytes.find_byte(field, 0, len, '=')
+        // The longest name we know is ALBUMARTIST, and no value we show is long.
+        if eq == len || eq > 16 || len > 1024 { continue }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(field[0..eq]))
+        let value = clean(std.text.from_utf8_lossy(field[eq + 1..]))
+        if value.is_empty() { continue }
+        if name == "title" { t.title = move value }
+        else if name == "artist" {
+            // A track by several people has this tag more than once.
+            if t.artist.is_empty() { t.artist = move value } else { t.artist.push(", "); t.artist.push(value) }
+        }
+        else if name == "albumartist" || name == "album artist" { t.album_artist = move value }
+        else if name == "album" { t.album = move value }
+        else if name == "date" || name == "year" { t.year = leading_number(value) }
+        else if name == "discnumber" { t.disc = leading_number(value) }
+        else if name == "tracknumber" { t.number = leading_number(value) }
+    }
+    t
+}
+
+/// The text without control characters, which could upset the terminal.
+fn clean(s: str) -> str {
+    let out = ""
+    for c in s.trim().chars() { out.push_char(std.text.Char(if c < 32 || (c >= 127 && c < 160) { 32 } else { c })) }
+    out
+}
+
+/// Adds one file; counts it as bad if it is not FLAC.
+pub fn Library.add(mut l: Library, dir: str, file: str) needs { std.sys.Fs } {
+    let done = try {
+        let fd = std.sys.Fs.open(std.path.join(dir, file), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = read_layout(fd, mut l.buf)?
+        fetch(fd, f.tags_at, std.num.min(f.tags_len, TAGS_MAX), mut l.buf)?
+        l.push(dir, file, f, read_tags(l.buf))
+        true
+    } catch { std.sys.IoError { .. } | NotFlac {} => false }
+    if !done { l.bad += 1 }
+}
+
+fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
+    let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
+    if t.title.is_empty() { t.title = clean(file[0..file.len() - 5]) }
+    if t.artist.is_empty() { t.artist = if t.album_artist.is_empty() { "Unknown artist" } else { t.album_artist.clone() } }
+    if t.album_artist.is_empty() { t.album_artist = t.artist.clone() }
+    if t.album.is_empty() { t.album = clean(std.path.file_name(dir) ?? dir.clone()) }
+    let artist = l.keep(t.artist, if last is .Some(p) { .Some(p.artist) } else { .None })
+    let seconds = (f.total / f.rate.to_u64()).to_u32()
+    let track = Track {
+        dir: l.keep(dir, if last is .Some(p) { .Some(p.dir) } else { .None })
+        file: l.text.push(file)
+        title: l.text.push(t.title)
+        artist
+        album_artist: if t.album_artist == t.artist { artist } else { l.keep(t.album_artist, if last is .Some(p) { .Some(p.album_artist) } else { .None }) }
+        album: l.keep(t.album, if last is .Some(p) { .Some(p.album) } else { .None })
+        year: t.year
+        disc: t.disc
+        number: t.number
+        channels: f.channels
+        bits: f.bits
+        rate: f.rate
+        seconds
+    }
+    l.tracks.push(track)
+    l.seconds += seconds.to_u64()
+}
+
+fn is_flac(name: str) -> bool {
+    name.len() > 5 && std.text.eq_ignore_ascii_case(name[name.floor_char_boundary(name.len() - 5)..], ".flac")
+}
+
+/// Adds a file, or every FLAC file in and under a folder.
+pub fn Library.scan(mut l: Library, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind is .File {
+        l.add(std.path.parent(path) ?? ".", std.path.file_name(path) ?? path.clone())
+        return
+    }
+    let todo: Vec<str> = [path.clone()]
+    while todo.len() > 0 {
+        let dir = todo.pop()?? ""
+        // A folder that may not be opened is passed over; the rest of the library still loads.
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if e.kind is .Dir { todo.push(std.path.join(dir, e.name)) }
+            else if is_flac(e.name) { l.add(dir, e.name) }
+        }
+    }
+}
+
+fn compare(l: Library, a: Track, b: Track) -> Ordering {
+    let by = if a.album_artist == b.album_artist { Ordering.Equal } else { fold_cmp(l.get(a.album_artist), l.get(b.album_artist)) }
+    if !(by is .Equal) { return by }
+    if a.year != b.year { return a.year.cmp(b.year) }
+    let album = if a.album == b.album { Ordering.Equal } else { fold_cmp(l.get(a.album), l.get(b.album)) }
+    if !(album is .Equal) { return album }
+    if a.disc != b.disc { return a.disc.cmp(b.disc) }
+    if a.number != b.number { return a.number.cmp(b.number) }
+    std.text.cmp(l.get(a.file), l.get(b.file))
+}
+
+/// Compares without regard to ASCII case, and allocates nothing.
+fn fold_cmp(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let p = std.text.ascii_lower(x[i])
+        let q = std.text.ascii_lower(y[i])
+        if p != q { return p.cmp(q) }
+    }
+    x.len().cmp(y.len())
+}
+
+/// Puts the tracks in order: artist, year, album, disc, number.
+pub fn Library.sort(mut l: Library) {
+    let tracks = std.mem.take(mut l.tracks)
+    tracks.sort_by { a, b => compare(l, a, b) }
+    l.tracks = move tracks
+    // Equal names from different folders are different spans; make them one, so albums can be compared by span.
+    for i in 1..l.tracks.len() {
+        let p = l.tracks[i - 1]
+        if l.get(p.album_artist) == l.get(l.tracks[i].album_artist) { l.tracks[i].album_artist = p.album_artist }
+        if l.get(p.album) == l.get(l.tracks[i].album) { l.tracks[i].album = p.album }
+    }
+    l.buf = std.bytes.Bytes.new()
+}
+
+pub fn Library.path(l: Library, i: u64) -> str { std.path.join(l.get(l.tracks[i].dir), l.get(l.tracks[i].file)) }
+
+/// Whether the title, artist or album has `needle`, in any case.
+pub fn Library.matches(l: Library, i: u64, needle: str) -> bool {
+    let t = l.tracks[i]
+    for s in [t.title, t.artist, t.album, t.album_artist] {
+        if (try { let _ = std.text.find_fold_from(l.get(s), needle, 0)?; true } catch { NotFound {} => false }) { return true }
+    }
+    false
+}

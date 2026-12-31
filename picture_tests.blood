@@ -1,0 +1,68 @@
+namespace pulse
+
+/// A picture whose left half is red and right half is blue.
+fn halves(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for _ in 0..h {
+        for x in 0..w { pixels.push_bytes(if x < w / 2 { b"\xff\x00\x00\xff" } else { b"\x00\x00\xff\xff" }) }
+    }
+    image.Image { w, h, pixels }
+}
+
+test "a cover in the file is found and shrunk" {
+    provide { std.sys.MemFs } {
+        let jpeg = image.jpeg_encode(halves(600, 400), 90)?
+        let song = flac.encode(flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 }, some_sound(5000, 16))?
+        // STREAMINFO is no longer the last block; the picture is.
+        let file = std.bytes.Bytes.new()
+        file.push_bytes(song.view_of()[0..4])
+        file.push_byte(0)
+        file.push_bytes(song.view_of()[5..42])
+        let block = std.bytes.Bytes.new()
+        block.push_u32_be(3)
+        block.push_u32_be(10)
+        block.push_str("image/jpeg")
+        block.push_u32_be(0)
+        for _ in 0..4 { block.push_u32_be(0) }
+        block.push_u32_be(jpeg.len().to_u32())
+        block.push_bytes(jpeg)
+        file.push_byte(0x86)
+        file.push_u24_be(block.len().to_u32())
+        file.push_bytes(block)
+        file.push_bytes(song.view_of()[42..])
+        std.sys.Fs.make_dir_all("music")?
+        std.sys.Fs.write("music/a.flac", file.into_vec())?
+        let l = Library.new()
+        l.scan("music")?
+        assert l.tracks.len() == 1
+        let c = Cover {}
+        c.load(l, 0)
+        assert c.pixels.len() == COVER_SIDE * COVER_SIDE
+        let small = c.sized(10)
+        assert small.len() == 100
+        assert (small[0] >> 16) > 230 && (small[0] & 255) < 25
+        assert (small[9] >> 16) < 25 && (small[9] & 255) > 230
+    }
+}
+
+test "a cut-off picture does no harm" {
+    let jpeg = image.jpeg_encode(halves(80, 80), 80)?
+    for n in 0..jpeg.len() { let _ = shrink(jpeg.view_of()[0..n]) }
+    for n in 0..60 { let _ = picture_start(jpeg.view_of()[0..n]) }
+}
+
+test "the waveform follows the sound" {
+    provide { std.sys.MemFs } {
+        // Silence first, then sound.
+        let pcm: Vec<u8> = Vec.filled(50_000 * 4, 0u8)
+        pcm.push_bytes(some_sound(50_000, 16))
+        std.sys.Fs.write("a.flac", flac.encode(flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 }, pcm)?)?
+        let w = Waveform {}
+        defer w.close()
+        w.start("a.flac")
+        while w.busy() { w.step(1_000_000) }
+        let h = w.heights(20)
+        for i in 0..9 { assert h[i] == 0.0 }
+        for i in 11..20 { assert h[i] > 0.8 }
+    }
+}

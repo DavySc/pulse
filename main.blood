@@ -1,0 +1,83 @@
+/// The outside of the player: arguments and the terminal.
+namespace pulse
+
+const VERSION: str = "0.2.0"
+const USAGE: str = "pulse $VERSION: plays FLAC files\n\nusage: pulse [FILE or FOLDER]...\n\nWithout any, it plays what is in your Music folder. Press ? inside for the keys.\n"
+/// The time between two pictures while something moves: about 30 a second.
+const FRAME_NS: u64 = 33_000_000
+
+fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut } {
+    // A Windows console may hand the answers to a terminal's questions over as typed keys; ask nothing.
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return false
+    }
+    let size = h.size()
+    let caps = terminal.caps_from_env()
+    // A plain Windows console shows every color but sets nothing that says so.
+    if caps.color is .C16 && std.sys.Env.var("TERM") is .None { caps.color = .Truecolor }
+    let u = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+    let picture: u64 = 0
+    let buf: [u8; 1024] = [0u8; 1024]
+    while !a.quit {
+        a.tick()
+        let playing = a.player.state is .Playing
+        a.spectrum.update(a.player.device, playing, a.place.bars)
+        draw(mut a, mut u.grid)
+        picture += 1
+        let n = u.present(picture)
+        if !h.show(mut u, n) { break }
+        // Asleep until a key when nothing moves.
+        let wake = if playing || !a.spectrum.at_rest() || a.waveform.busy() { h.now() + FRAME_NS } else { 0u64 }
+        h.sync_input_deadline(u.esc_due)
+        let got = h.read(u.wait_deadline(wake), mut buf)
+        if got < 0 { break }
+        u.keys_from_host(h)
+        loop {
+            match u.read_event(buf[0..got.to_u64()]) {
+                .None => break,
+                .Key { code, mods, kind, .. } => {
+                    if kind != terminal.KEY_RELEASE { a.key(code, (mods & terminal.MOD_CTRL) != 0) }
+                },
+                .Mouse { kind, button, col, row, .. } => a.mouse(kind, button, col.to_u64(), row.to_u64()),
+                _ => (),
+            }
+        }
+    }
+    let _ = terminal.Host.close(move h)
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut } {
+        let paths = std.os.args()
+        if paths.len() == 1 && (paths[0] == "--help" || paths[0] == "-h" || paths[0] == "--version") {
+            std.sys.Stdio.write_out(if paths[0] == "--version" { "pulse $VERSION\n" } else { USAGE }) ?? ()
+            return 0
+        }
+        if paths.is_empty() {
+            let home = std.sys.Env.var("USERPROFILE") ?? "."
+            paths.push(std.path.join(home.replace("\\", "/"), "Music"))
+        }
+        let library = Library.new()
+        for p in paths {
+            try { library.scan(p.replace("\\", "/"))? } catch { std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("pulse: cannot open $p")
+                return 1
+            } }
+        }
+        if library.tracks.is_empty() {
+            std.sys.Stdio.eprintln("pulse: no FLAC files in ${std.text.join(paths, ", ")}")
+            return 1
+        }
+        library.sort()
+        let a = App.new(move library)
+        // A single file was asked for by name, so it plays at once.
+        if a.library.tracks.len() == 1 { a.play_selected() }
+        let ok = run(mut a)
+        a.close()
+        if !ok { std.sys.Stdio.eprintln("pulse: not a terminal") }
+        if ok { 0 } else { 1 }
+    }
+}
