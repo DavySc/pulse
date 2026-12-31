@@ -5,8 +5,9 @@ Package {
     entry: "pulse.main"
     ffi: Ffi {
         symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory", "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "WaitForSingleObject",
-            "AcquireCredentialsHandleW", "InitializeSecurityContextW", "EncryptMessage", "DecryptMessage", "QueryContextAttributesW", "FreeContextBuffer", "DeleteSecurityContext", "FreeCredentialsHandle"]
-        windows: Link { libs: ["winmm", "secur32", "libvcruntime"] }
+            "AcquireCredentialsHandleW", "InitializeSecurityContextW", "EncryptMessage", "DecryptMessage", "QueryContextAttributesW", "FreeContextBuffer", "DeleteSecurityContext", "FreeCredentialsHandle",
+            "BCrypt*"]
+        windows: Link { libs: ["winmm", "secur32", "bcrypt", "libvcruntime"] }
     }
     deps: [
         Dep { name: "flac", source: .Blood }

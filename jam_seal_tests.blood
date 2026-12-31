@@ -1,0 +1,160 @@
+namespace pulse
+
+/// The cryptography of Blood's own library: a second opinion, for tests only.
+layer BloodCrypt: Crypt needs { std.sys.Random } {
+    fn pair() -> (Vec<u8>, Vec<u8>) {
+        let d = std.sys.Random.bytes(32) ?? []
+        (d.clone(), std.crypto.x25519_public(key32(d)).to_vec())
+    }
+    fn agree(secret: [u8], peer: [u8]) -> Vec<u8> {
+        if peer.len() != 32 { return [] }
+        try { std.crypto.x25519_shared(key32(secret), key32(peer))?.to_vec() } catch { _ => [] }
+    }
+    fn hash(d: [u8]) -> Vec<u8> { std.crypto.sha256(d).to_vec() }
+    fn hmac(key: [u8], d: [u8]) -> Vec<u8> { std.crypto.hmac_sha256(key, d).to_vec() }
+    fn lock(key: [u8], nonce: [u8], also: [u8], d: [u8]) -> Vec<u8> {
+        let out = std.bytes.Bytes.new()
+        try { std.crypto.aes_gcm_seal(key, nonce, also, d, mut out)? } catch { _ => return [] }
+        out.into_vec()
+    }
+    fn unlock(key: [u8], nonce: [u8], also: [u8], d: [u8]) -> Option<Vec<u8>> {
+        let out = std.bytes.Bytes.new()
+        try { std.crypto.aes_gcm_open(key, nonce, also, d, mut out)? } catch { _ => return .None }
+        .Some(out.into_vec())
+    }
+}
+
+fn key32(d: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..std.num.min<u64>(d.len(), 32) { out[i] = d[i] }
+    out
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let d: [u8] = s
+    [(std.enc.hex_nibble(d[i * 2]) ?? 0) << 4 | (std.enc.hex_nibble(d[i * 2 + 1]) ?? 0) for i in 0..d.len() / 2]
+}
+
+test "seal: it is Noise, by a test vector that others made" {
+    provide { std.sys.Random.Live, BloodCrypt } {
+        // From the vectors of cacophony, Noise_NNpsk0_25519_AESGCM_SHA256.
+        let psk = unhex("54686973206973206d7920417573747269616e20706572737065637469766521")
+        let about = unhex("4a6f686e2047616c74")
+        let a = Seal.begin(true, psk, about)
+        let b = Seal.begin(false, psk, about)
+        let ea = unhex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")
+        let eb = unhex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")
+        let one = a.greet(unhex("4c756477696720766f6e204d69736573"), [], (ea.clone(), std.crypto.x25519_public(key32(ea)).to_vec())) ?? []
+        assert hex(one) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79447c37a89fc17813788d30df2d59501d6066f5f8aecc3406bbd9829f2d24a531b1"
+        let (said, peer) = b.meet(one) ?? ([], [])
+        assert hex(said) == "4c756477696720766f6e204d69736573"
+        let two = b.greet(unhex("4d757272617920526f746862617264"), peer, (eb.clone(), std.crypto.x25519_public(key32(eb)).to_vec())) ?? []
+        assert hex(two) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088432f29d79368ef9de4e1ae7a362fb05bf0ad668e026bf5714554497b3a720461"
+        let (back, _) = a.meet(two) ?? ([], [])
+        assert hex(back) == "4d757272617920526f746862617264"
+        assert hex(a.hash) == "9f3b1f9afd7767767b5b9d1069844a6154fdbdcc36dfb3e31c0fffc5c973d530" && a.hash == b.hash
+        a.split()
+        b.split()
+        assert hex(a.to.shut([], unhex("462e20412e20486179656b")) ?? []) == "7c01e898a6201f36aecee532e29cd0b7f8ffa29d3366ad0dce39a6"
+        assert hex(b.to.shut([], unhex("4361726c204d656e676572")) ?? []) == "a9ff535aace3db6a1da1a7fb00fe2de2622bb373abad9fb42c00e0"
+        assert hex(a.to.shut([], unhex("4a65616e2d426170746973746520536179")) ?? []) == "6cfc49a3e65472edc2d0152abe5ce950170a8a47c959f30bd48b5f0aacf29adbfd"
+        assert hex(b.to.shut([], unhex("457567656e2042f6686d20766f6e2042617765726b")) ?? []) == "9bc86e6d974ed21ba04604a94aa68de21677eb409ead070c0cd569b069ee19ba142aa4c1a9"
+    }
+}
+
+/// Two ends and the line between them.
+struct Couple { a: Seal, b: Seal, ab: std.bytes.Bytes, ba: std.bytes.Bytes, to_a: std.bytes.Bytes, to_b: std.bytes.Bytes }
+
+fn couple(sa: [u8], sb: [u8]) -> Couple needs { Crypt } {
+    Couple { a: Seal.new(true, sa), b: Seal.new(false, sb), ab: std.bytes.Bytes.new(), ba: std.bytes.Bytes.new(), to_a: std.bytes.Bytes.new(), to_b: std.bytes.Bytes.new() }
+}
+
+fn Couple.talk(mut c: Couple, mut from_a: std.bytes.Bytes, mut from_b: std.bytes.Bytes) needs { Crypt } {
+    for _ in 0..4 {
+        c.a.go(mut c.ba, mut c.ab, mut from_a, mut c.to_a)
+        c.b.go(mut c.ab, mut c.ba, mut from_b, mut c.to_b)
+    }
+}
+
+test "seal: what one says the other hears, and no one else" {
+    provide { std.sys.Random.Live, BloodCrypt } {
+        let c = couple(secret(), secret())
+        let long = std.bytes.Bytes.new()
+        for i in 0..200_000u64 { long.push_byte((i * 7).to_u8()) }
+        let want = long.clone()
+        let short_one = std.bytes.Bytes.new()
+        short_one.push_str("Low Tide")
+        c.a.go(mut c.ba, mut c.ab, mut long, mut c.to_a)
+        // Nothing of it goes out before the other has proven the secret.
+        assert c.ab.len() == 50 && long.len() == 200_000
+        c.talk(mut long, mut short_one)
+        assert c.a.step is .Open && c.b.step is .Open
+        assert c.to_b.len() == 200_000 && std.bytes.eq(c.to_b, want)
+        assert std.bytes.eq(c.to_a, b"Low Tide")
+        // A changed byte, and it is over.
+        long.push_str("again")
+        c.a.go(mut c.ba, mut c.ab, mut long, mut c.to_a)
+        assert !contains(c.ab, "again")
+        let d = c.ab.clone().into_vec()
+        d[7] = d[7] ^ 1
+        c.ab.clear()
+        c.ab.push_bytes(d)
+        c.b.go(mut c.ab, mut c.ba, mut short_one, mut c.to_b)
+        assert c.b.step is .Broken && c.to_b.len() == 200_000
+    }
+}
+
+test "seal: another secret, a repeated message or a swapped one gets nowhere" {
+    provide { std.sys.Random.Live, BloodCrypt } {
+        let none = std.bytes.Bytes.new()
+        let other = std.bytes.Bytes.new()
+        let c = couple(secret(), b"9876543210")
+        c.talk(mut none, mut other)
+        assert c.b.step is .Broken && !(c.a.step is .Open)
+        let d = couple(secret(), secret())
+        d.talk(mut none, mut other)
+        for s in ["one", "two"] {
+            none.push_str(s)
+            d.a.go(mut d.ba, mut d.ab, mut none, mut d.to_a)
+        }
+        // The second before the first.
+        let raw = d.ab.clone().into_vec()
+        let n = 2 + raw[1].to_u64()
+        d.ab.clear()
+        d.ab.push_bytes(raw.view_of()[n..])
+        d.ab.push_bytes(raw.view_of()[0..n])
+        d.b.go(mut d.ab, mut d.ba, mut other, mut d.to_b)
+        assert d.b.step is .Broken && d.to_b.is_empty()
+        // All zeros as a key leads to nothing.
+        let e = couple(secret(), secret())
+        let bad: Vec<u8> = Vec.filled(50, 0u8)
+        bad[1] = 48
+        e.ab.push_bytes(bad)
+        e.b.go(mut e.ab, mut e.ba, mut other, mut e.to_b)
+        assert e.b.step is .Broken
+    }
+}
+
+test "seal: Windows and Blood come to the same" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Random.Live, Cng, WaveOut } {
+        for round in 0..20u64 {
+            let d = std.sys.Random.bytes(1 + round * 500)?
+            let key = std.sys.Random.bytes(32)?
+            let nonce = std.sys.Random.bytes(12)?
+            let (hash, mac, sealed, mine) = provide { WindowsCrypt } { (Crypt.hash(d), Crypt.hmac(key, d), Crypt.lock(key, nonce, d.view_of()[0..1], d), Crypt.pair()) }
+            let (hash2, mac2, sealed2, theirs) = provide { BloodCrypt } { (Crypt.hash(d), Crypt.hmac(key, d), Crypt.lock(key, nonce, d.view_of()[0..1], d), Crypt.pair()) }
+            assert hash == hash2 && mac == mac2
+            assert sealed == sealed2 && sealed.len() == d.len() + 16
+            assert mine.1.len() == 32
+            let x = provide { WindowsCrypt } { Crypt.agree(mine.0, theirs.1) }
+            let y = provide { BloodCrypt } { Crypt.agree(theirs.0, mine.1) }
+            assert x.len() == 32 && x == y
+            let back = provide { WindowsCrypt } { Crypt.unlock(key, nonce, d.view_of()[0..1], sealed2) }
+            assert back == .Some(d.clone())
+            sealed[0] = sealed[0] ^ 1
+            assert (provide { WindowsCrypt } { Crypt.unlock(key, nonce, d.view_of()[0..1], sealed) }) is .None
+        }
+        assert (provide { WindowsCrypt } { Crypt.agree(Crypt.pair().0, Vec.filled(32, 0u8)) }).is_empty()
+    }
+}

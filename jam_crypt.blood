@@ -1,0 +1,134 @@
+/// The cryptography of Windows (CNG), for `jam_seal.blood`. Windows 10 or later.
+namespace pulse
+
+extern service Cng {
+    fn hash(kind: u64, @ptr key: [u8], key_len: u32, @ptr d: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
+    fn make_key(kind: u64, mut key: u64, room: u64, room_len: u32, @ptr secret: [u8], len: u32, flags: u32) -> i32 = "BCryptGenerateSymmetricKey"
+    fn encrypt(key: u64, @ptr d: [u8], len: u32, how: u64, iv: u64, iv_len: u32, @ptr mut out: [u8], out_len: u32, mut made: u32, flags: u32) -> i32 = "BCryptEncrypt"
+    fn decrypt(key: u64, @ptr d: [u8], len: u32, how: u64, iv: u64, iv_len: u32, @ptr mut out: [u8], out_len: u32, mut made: u32, flags: u32) -> i32 = "BCryptDecrypt"
+    fn drop_key(key: u64) -> i32 = "BCryptDestroyKey"
+    fn open_kind(mut kind: u64, @ptr name: [u16], by: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn set(at: u64, @ptr name: [u16], @ptr value: [u16], len: u32, flags: u32) -> i32 = "BCryptSetProperty"
+    fn close_kind(kind: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    fn new_pair(kind: u64, mut key: u64, bits: u32, flags: u32) -> i32 = "BCryptGenerateKeyPair"
+    fn finish_pair(key: u64, flags: u32) -> i32 = "BCryptFinalizeKeyPair"
+    fn show(key: u64, with: u64, @ptr form: [u16], @ptr mut out: [u8], out_len: u32, mut made: u32, flags: u32) -> i32 = "BCryptExportKey"
+    fn read(kind: u64, with: u64, @ptr form: [u16], mut key: u64, @ptr d: [u8], len: u32, flags: u32) -> i32 = "BCryptImportKeyPair"
+    fn agree(mine: u64, theirs: u64, mut shared: u64, flags: u32) -> i32 = "BCryptSecretAgreement"
+    fn take_shared(shared: u64, @ptr how: [u16], with: u64, @ptr mut out: [u8], out_len: u32, mut made: u32, flags: u32) -> i32 = "BCryptDeriveKey"
+    fn drop_shared(shared: u64) -> i32 = "BCryptDestroySecret"
+}
+
+const CNG_SHA256: u64 = 0x41
+const CNG_HMAC_SHA256: u64 = 0xb1
+const CNG_AES_GCM: u64 = 0x1e1
+
+/// X25519 at Windows, or 0.
+fn open_curve() -> u64 needs { Cng } {
+    let kind: u64 = 0
+    if Cng.open_kind(mut kind, wide_text("ECDH"), 0, 0) != 0 { return 0 }
+    let curve = wide_text("curve25519")
+    if Cng.set(kind, wide_text("ECCCurveName"), curve, (curve.len() * 2).to_u32(), 0) != 0 {
+        let _ = Cng.close_kind(kind, 0)
+        return 0
+    }
+    kind
+}
+
+/// Encrypts or decrypts with AES-GCM. Windows wants the addresses of the nonce, the tag and the rest in one place.
+fn gcm(key: [u8], nonce: [u8], also: [u8], d: [u8], tag: [u8], mut out: [u8]) -> Option<Vec<u8>> needs { Cng, WaveOut } {
+    if key.len() != 32 || nonce.len() != 12 || also.len() > 1024 { return .None }
+    let memory = WaveOut.alloc(0, 4096, 0x3000, 4)
+    if memory == 0 { return .None }
+    defer { let _ = WaveOut.free(memory, 0, 0x8000) }
+    let (at_nonce, at_tag, at_also) = (memory + 128, memory + 160, memory + 256)
+    WaveOut.put(at_nonce, nonce, 12)
+    if tag.len() == 16 { WaveOut.put(at_tag, tag, 16) }
+    if also.len() > 0 { WaveOut.put(at_also, also, also.len()) }
+    // BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO
+    let h: Vec<u8> = []
+    h.push_u32_le(88)
+    h.push_u32_le(1)
+    h.push_u64_le(at_nonce)
+    h.push_u64_le(12)
+    h.push_u64_le(if also.len() > 0 { at_also } else { 0 })
+    h.push_u64_le(also.len())
+    h.push_u64_le(at_tag)
+    h.push_u64_le(16)
+    for _ in 0..4 { h.push_u64_le(0) }
+    WaveOut.put(memory, h, 88)
+    let handle: u64 = 0
+    if Cng.make_key(CNG_AES_GCM, mut handle, 0, 0, key, 32, 0) != 0 { return .None }
+    defer { let _ = Cng.drop_key(handle) }
+    let made: u32 = 0
+    let len = out.len().to_u32()
+    let code = if tag.len() == 16 { Cng.decrypt(handle, d, d.len().to_u32(), memory, 0, 0, mut out, len, mut made, 0) }
+        else { Cng.encrypt(handle, d, d.len().to_u32(), memory, 0, 0, mut out, len, mut made, 0) }
+    if code != 0 || made != len { return .None }
+    let t: Vec<u8> = Vec.filled(16, 0u8)
+    WaveOut.take(mut t, at_tag, 16)
+    .Some(move t)
+}
+
+pub layer WindowsCrypt: Crypt needs { Cng, WaveOut } {
+    fn pair() -> (Vec<u8>, Vec<u8>) {
+        let kind = open_curve()
+        if kind == 0 { return ([], []) }
+        defer { let _ = Cng.close_kind(kind, 0) }
+        let key: u64 = 0
+        if Cng.new_pair(kind, mut key, 255, 0) != 0 { return ([], []) }
+        defer { let _ = Cng.drop_key(key) }
+        if Cng.finish_pair(key, 0) != 0 { return ([], []) }
+        // Eight bytes in front, and then X, Y and the secret, 32 bytes each.
+        let d: Vec<u8> = Vec.filled(200, 0u8)
+        let made: u32 = 0
+        if Cng.show(key, 0, wide_text("ECCPRIVATEBLOB"), mut d, 200, mut made, 0) != 0 || made != 104 { return ([], []) }
+        (d.slice(0, 104), d.slice(8, 40))
+    }
+    fn agree(secret: [u8], peer: [u8]) -> Vec<u8> {
+        if secret.len() != 104 || peer.len() != 32 { return [] }
+        let kind = open_curve()
+        if kind == 0 { return [] }
+        defer { let _ = Cng.close_kind(kind, 0) }
+        let (mine, theirs, shared) = (0u64, 0u64, 0u64)
+        if Cng.read(kind, 0, wide_text("ECCPRIVATEBLOB"), mut mine, secret, 104, 0) != 0 { return [] }
+        defer { let _ = Cng.drop_key(mine) }
+        let d: Vec<u8> = []
+        d.push_u32_le(0x504b_4345)
+        d.push_u32_le(32)
+        d.push_bytes(peer)
+        for _ in 0..32 { d.push(0) }
+        if Cng.read(kind, 0, wide_text("ECCPUBLICBLOB"), mut theirs, d, 72, 0) != 0 { return [] }
+        defer { let _ = Cng.drop_key(theirs) }
+        if Cng.agree(mine, theirs, mut shared, 0) != 0 { return [] }
+        defer { let _ = Cng.drop_shared(shared) }
+        let out: Vec<u8> = Vec.filled(32, 0u8)
+        let made: u32 = 0
+        if Cng.take_shared(shared, wide_text("TRUNCATE"), 0, mut out, 32, mut made, 0) != 0 || made != 32 { return [] }
+        // Windows gives the number with its last byte first.
+        let turned = [out[31 - i] for i in 0..32u64]
+        // A key of the other that leads to nothing is refused, as RFC 7748 advises.
+        if turned.any({ b => b != 0 }) { turned } else { [] }
+    }
+    fn hash(d: [u8]) -> Vec<u8> {
+        let out: Vec<u8> = Vec.filled(32, 0u8)
+        if Cng.hash(CNG_SHA256, [], 0, d, d.len().to_u32(), mut out, 32) == 0 { out } else { [] }
+    }
+    fn hmac(key: [u8], d: [u8]) -> Vec<u8> {
+        let out: Vec<u8> = Vec.filled(32, 0u8)
+        if Cng.hash(CNG_HMAC_SHA256, key, key.len().to_u32(), d, d.len().to_u32(), mut out, 32) == 0 { out } else { [] }
+    }
+    fn lock(key: [u8], nonce: [u8], also: [u8], d: [u8]) -> Vec<u8> {
+        let out: Vec<u8> = Vec.filled(d.len(), 0u8)
+        let tag = gcm(key, nonce, also, d, [], mut out) ?? return []
+        out.push_bytes(tag)
+        out
+    }
+    fn unlock(key: [u8], nonce: [u8], also: [u8], d: [u8]) -> Option<Vec<u8>> {
+        if d.len() < 16 { return .None }
+        let n = d.len() - 16
+        let out: Vec<u8> = Vec.filled(n, 0u8)
+        if gcm(key, nonce, also, d[0..n], d[n..], mut out) is .None { return .None }
+        .Some(move out)
+    }
+}

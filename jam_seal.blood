@@ -1,0 +1,198 @@
+/// Encryption between two people in a jam, whatever is between them: a home network, a server, a company. It is the
+/// Noise protocol (noiseprotocol.org), revision 34, pattern NNpsk0 with X25519, AES-256-GCM and SHA-256: both make a
+/// new key for each connection, and only who has the secret of the invite code can take part. The protocol is not
+/// made here, and neither is the cryptography, which is that of Windows (`jam_crypt.blood`).
+///
+/// This has not been looked at by anyone who does this for a living.
+namespace pulse
+
+/// The cryptography that is needed. In the program it is that of Windows.
+pub service Crypt {
+    /// A new pair of keys: the secret one, in a form that only `agree` needs to understand, and the public one.
+    fn pair() -> (Vec<u8>, Vec<u8>);
+    /// What only the two of them can work out; empty if the key of the other is no good.
+    fn agree(secret: [u8], peer: [u8]) -> Vec<u8>;
+    fn hash(d: [u8]) -> Vec<u8>;
+    fn hmac(key: [u8], d: [u8]) -> Vec<u8>;
+    /// AES-256-GCM: encrypts, with a tag of 16 bytes behind it that also covers `also`. Empty if it fails.
+    fn lock(key: [u8], nonce: [u8], also: [u8], d: [u8]) -> Vec<u8>;
+    /// None if anything was changed.
+    fn unlock(key: [u8], nonce: [u8], also: [u8], d: [u8]) -> Option<Vec<u8>>;
+}
+
+const NOISE_NAME: str = "Noise_NNpsk0_25519_AESGCM_SHA256"
+/// What both must have in mind, so that nothing of another version or program is taken for ours.
+const NOISE_ABOUT: str = "pulse jam 2"
+/// The longest piece, as Noise has it, less the tag.
+const SEAL_MAX: u64 = 65_519
+
+/// A key, and how often it was used.
+struct Lock { key: Vec<u8> = [], used: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum SealStep { Start, Waiting, Open, Broken }
+
+pub struct Seal {
+    /// Who begins: the guest.
+    first: bool
+    step: SealStep = .Start
+    psk: Vec<u8>
+    chain: Vec<u8>
+    hash: Vec<u8>
+    lock: Lock = Lock {}
+    secret: Vec<u8> = []
+    to: Lock = Lock {}
+    from: Lock = Lock {}
+}
+
+pub fn Seal.new(first: bool, secret: [u8]) -> Seal needs { Crypt } {
+    // Noise wants 32 bytes; the code holds fewer.
+    Seal.begin(first, Crypt.hmac(std.bytes.of_str("pulse jam 2 key"), secret), std.bytes.of_str(NOISE_ABOUT))
+}
+
+fn Seal.begin(first: bool, psk: [u8], about: [u8]) -> Seal needs { Crypt } {
+    let name: Vec<u8> = std.bytes.of_str(NOISE_NAME)
+    let s = Seal { first, psk: psk.to_vec(), chain: name.clone(), hash: move name }
+    s.mix_hash(about)
+    s
+}
+
+fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let d = a.to_vec()
+    d.push_bytes(b)
+    d
+}
+
+/// Two or three keys out of one, as HKDF does it.
+fn spread(chain: [u8], d: [u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) needs { Crypt } {
+    let temp = Crypt.hmac(chain, d)
+    let a = Crypt.hmac(temp, [1u8])
+    let b = Crypt.hmac(temp, joined(a, [2u8]))
+    let c = Crypt.hmac(temp, joined(b, [3u8]))
+    (move a, move b, move c)
+}
+
+fn Seal.mix_hash(mut s: Seal, d: [u8]) needs { Crypt } { s.hash = Crypt.hash(joined(s.hash, d)) }
+
+fn Seal.mix_key(mut s: Seal, d: [u8]) needs { Crypt } {
+    let (chain, key, _) = spread(s.chain, d)
+    s.chain = move chain
+    s.lock = Lock { key: move key }
+}
+
+fn Seal.mix_psk(mut s: Seal) needs { Crypt } {
+    let (chain, also, key) = spread(s.chain, s.psk)
+    s.chain = move chain
+    s.mix_hash(also)
+    s.lock = Lock { key: move key }
+}
+
+fn Lock.nonce(k: Lock) -> Vec<u8> {
+    let d: Vec<u8> = [0, 0, 0, 0]
+    d.push_u64_be(k.used)
+    d
+}
+
+fn Lock.shut(mut k: Lock, also: [u8], d: [u8]) -> Option<Vec<u8>> needs { Crypt } {
+    let out = Crypt.lock(k.key, k.nonce(), also, d)
+    k.used += 1
+    if out.len() == d.len() + 16 { .Some(move out) } else { .None }
+}
+
+fn Lock.open(mut k: Lock, also: [u8], d: [u8]) -> Option<Vec<u8>> needs { Crypt } {
+    if d.len() < 16 { return .None }
+    let out = Crypt.unlock(k.key, k.nonce(), also, d)
+    k.used += 1
+    out
+}
+
+/// My half of the greeting: a new public key, and `extra`, encrypted.
+fn Seal.greet(mut s: Seal, extra: [u8], peer: [u8], pair: (Vec<u8>, Vec<u8>)) -> Option<Vec<u8>> needs { Crypt } {
+    if s.first { s.mix_psk() }
+    let (secret, public) = pair.clone()
+    s.mix_hash(public)
+    s.mix_key(public)
+    s.secret = move secret
+    if !s.first {
+        let shared = Crypt.agree(s.secret, peer)
+        if shared.len() != 32 { return .None }
+        s.mix_key(shared)
+    }
+    let sealed = s.lock.shut(s.hash, extra) ?? return .None
+    s.mix_hash(sealed)
+    let out = move public
+    out.push_bytes(sealed)
+    .Some(move out)
+}
+
+/// The half of the other: gives what came with it, and their key.
+fn Seal.meet(mut s: Seal, d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> needs { Crypt } {
+    if d.len() < 48 { return .None }
+    if !s.first { s.mix_psk() }
+    let peer = d[0..32]
+    s.mix_hash(peer)
+    s.mix_key(peer)
+    if s.first {
+        let shared = Crypt.agree(s.secret, peer)
+        if shared.len() != 32 { return .None }
+        s.mix_key(shared)
+    }
+    let extra = s.lock.open(s.hash, d[32..]) ?? return .None
+    s.mix_hash(d[32..])
+    .Some((move extra, peer.to_vec()))
+}
+
+/// The greeting is over: a key for each direction, and all that led to them is forgotten.
+fn Seal.split(mut s: Seal) needs { Crypt } {
+    let (a, b, _) = spread(s.chain, [])
+    s.to = Lock { key: if s.first { a.clone() } else { b.clone() } }
+    s.from = Lock { key: if s.first { b.clone() } else { a.clone() } }
+    s.secret = []
+    s.chain = []
+    s.lock = Lock {}
+    s.step = .Open
+}
+
+fn push_piece(mut raw_out: std.bytes.Bytes, d: [u8]) {
+    raw_out.push_byte((d.len() >> 8).to_u8())
+    raw_out.push_byte((d.len() & 255).to_u8())
+    raw_out.push_bytes(d)
+}
+
+/// Goes on: `raw_in` and `raw_out` are what goes over the line; `out` is to be said, and `got` was said.
+pub fn Seal.go(mut s: Seal, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.Bytes, mut out: std.bytes.Bytes, mut got: std.bytes.Bytes) needs { Crypt } {
+    if s.first && s.step is .Start {
+        s.step = .Waiting
+        let hello = s.greet([], [], Crypt.pair())
+        if hello is .Some(d) { push_piece(mut raw_out, d) } else { s.step = .Broken }
+    }
+    while !(s.step is .Broken) && raw_in.len() >= 2 {
+        let n = raw_in.byte(0).to_u64() << 8 | raw_in.byte(1).to_u64()
+        // Until the secret is proven, only a greeting is listened to, and that has one length.
+        if n < 16 || (!(s.step is .Open) && n != 48) {
+            s.step = .Broken
+            break
+        }
+        if raw_in.len() < 2 + n { break }
+        let d = raw_in.view_range(2, 2 + n).to_vec()
+        raw_in.consume(2 + n)
+        if s.step is .Open {
+            if s.from.open([], d) is .Some(plain) { got.push_bytes(plain) } else { s.step = .Broken }
+            continue
+        }
+        let met = s.meet(d)
+        s.step = .Broken
+        if met is .Some((_, peer)) {
+            if s.first { s.split() } else if s.greet([], peer, Crypt.pair()) is .Some(answer) {
+                push_piece(mut raw_out, answer)
+                s.split()
+            }
+        }
+    }
+    while s.step is .Open && !out.is_empty() {
+        let n = std.num.min(out.len(), SEAL_MAX)
+        let sealed = s.to.shut([], out.view_range(0, n))
+        out.consume(n)
+        if sealed is .Some(d) { push_piece(mut raw_out, d) } else { s.step = .Broken }
+    }
+}
