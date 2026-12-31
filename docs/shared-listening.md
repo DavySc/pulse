@@ -116,7 +116,7 @@ The traffic is 1 Mbit/s of FLAC for each of three listeners, in and out again. T
 because each guest has a line of their own that only the guest and the host can read (section 3.10).
 
 **Recommendation: build the relay as the way between homes, and keep the private network as the one that already
-works.** For the work laptop the relay is the only realistic way. It also takes away the weakest spot of Tailscale
+works.** For the work laptop the relay has by far the best chance, though no certainty. It also takes away the weakest spot of Tailscale
 here, a computer that is open wider than meant. But it comes after the test with two real computers, since it adds
 nothing to whether the music is in step, and after a look at whether the work laptop allows it at all (section 8.6).
 
@@ -379,7 +379,8 @@ directions.
 **How a line is made**
 
 1. The host opens a *control line* and gives the relay's password and the name of a room. Without the password nobody
-   can open a room, so that strangers cannot use the server to pass on whatever they like.
+   can open a room, so that strangers cannot use the server to pass on whatever they like. A company that inspects its traffic could read that
+   password, so host from home and join from work.
 2. A guest connects with the name of the room, twice: for messages and for songs.
 3. For each, the relay gives the host a one-time number over the control line. The host makes a new connection with
    that number, and the relay ties the two together.
