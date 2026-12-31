@@ -81,8 +81,8 @@ test "tags are read, and cut-off ones do no harm" {
     let d = std.bytes.Bytes.new()
     d.push_u32_le(1)
     d.push_str("x")
-    d.push_u32_le(4)
-    for s in ["TITLE=Tea\u{1b}[2J", "Artist=A", "ARTIST=B", "tracknumber=3/12"] {
+    d.push_u32_le(5)
+    for s in ["TITLE=Tea\u{1b}[2J", "Artist=A", "ARTIST=B", "tracknumber=3/12", "REPLAYGAIN_ALBUM_GAIN=-6.0206 dB"] {
         d.push_u32_le(s.len().to_u32())
         d.push_str(s)
     }
@@ -90,5 +90,6 @@ test "tags are read, and cut-off ones do no harm" {
     assert t.title == "Tea [2J"
     assert t.artist == "A, B"
     assert t.number == 3
+    assert t.album_gain > 0.49 && t.album_gain < 0.51 && t.track_gain == 0.0
     for n in 0..d.len() { let _ = read_tags(d.view_range(0, n)) }
 }

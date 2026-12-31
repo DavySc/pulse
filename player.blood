@@ -8,25 +8,33 @@ pub enum State { Stopped, Playing, Paused }
 pub enum Repeat { Off, All, One }
 
 /// From `frame` on, counted on the device, `track` is heard, starting with its sample `sample`.
+/// `at` is its place in the order, or for a song from the queue the place after which it was put in between.
 @derive(Copy)
-struct Segment { frame: u64, track: u64, sample: u64 }
+struct Segment { frame: u64, track: u64, sample: u64, at: u64, queued: bool }
 
 pub linear struct Player {
     device: Device = Device {}
     /// The song being decoded, which near the end of a song is already the next one.
     stream: Option<Stream> = .None
     segments: Vec<Segment> = []
-    /// Whether the next sound from `stream` is the start of a song.
+    /// Whether the next sound from `stream` is the start of a song, or of what is played of it: from this sample.
     starting: bool = false
+    start_sample: u64 = 0
     block: Vec<u8> = []
     state: State = .Stopped
     /// The tracks in the order they play, and where in it `stream` is.
     order: Vec<u32> = []
     at: u64 = 0
+    /// What `stream` is instead, if it came from the queue.
+    queued: Option<u64> = .None
+    /// The tracks that play before the order goes on, and how often that list was changed.
+    queue: Vec<u64> = []
+    queue_edits: u64 = 0
     shuffled: bool = false
     repeat: Repeat = .Off
     volume: u64 = 80
     muted: bool = false
+    gain: Gain = .Album
     /// What went wrong last, for the interface to show.
     trouble: str = ""
 }
@@ -57,6 +65,12 @@ pub fn Player.now(p: Player) -> Option<(u64, u64)> {
 /// Puts `count` tracks in order, or in a random one that starts with the track playing now.
 pub fn Player.arrange(mut p: Player, count: u64, seed: u64) {
     let current: Option<u32> = if p.order.is_empty() { .None } else { .Some(p.order[p.at]) }
+    let places = [p.order[s.at] for s in p.segments]
+    p.put_in_order(count, seed, current)
+    for i in 0..places.len() { p.segments[i].at = p.order.find_index({ x => x == places[i] }) ?? 0 }
+}
+
+fn Player.put_in_order(mut p: Player, count: u64, seed: u64, current: Option<u32>) {
     p.order.clear()
     for i in 0..count { p.order.push(i.to_u32()) }
     p.at = 0
@@ -78,18 +92,26 @@ pub fn Player.arrange(mut p: Player, count: u64, seed: u64) {
     }
 }
 
+fn Player.open_track(mut p: Player, l: Library, track: u64) -> bool needs { std.sys.Fs } {
+    p.drop_stream()
+    let opened = try { Option.Some(Stream.open(l.path(track))?) } catch { std.sys.IoError { .. } | NotFlac {} => .None }
+    if move opened is .Some(s) {
+        p.put_stream(move s)
+        return true
+    }
+    p.trouble = "Cannot play ${l.get(l.tracks[track].title)}"
+    false
+}
+
 /// Opens the track at `at`, going on in the direction of `step` past ones that cannot be opened.
 fn Player.open_from(mut p: Player, l: Library, at: u64, back: bool) -> bool needs { std.sys.Fs } {
-    p.drop_stream()
     let i = at
     for _ in 0..p.order.len() {
-        let opened = try { Option.Some(Stream.open(l.path(p.order[i].to_u64()))?) } catch { std.sys.IoError { .. } | NotFlac {} => .None }
-        if move opened is .Some(s) {
-            p.put_stream(move s)
+        if p.open_track(l, p.order[i].to_u64()) {
             p.at = i
+            p.queued = .None
             return true
         }
-        p.trouble = "Cannot play ${l.get(l.tracks[p.order[i].to_u64()].title)}"
         if back {
             if i == 0 { return false }
             i -= 1
@@ -104,12 +126,59 @@ fn Player.open_from(mut p: Player, l: Library, at: u64, back: bool) -> bool need
     false
 }
 
+/// Takes the first song from the queue that can be opened.
+fn Player.open_queued(mut p: Player, l: Library) -> bool needs { std.sys.Fs } {
+    while p.queue.len() > 0 {
+        let track = p.unqueue(0) ?? break
+        if p.open_track(l, track) {
+            p.queued = .Some(track)
+            return true
+        }
+    }
+    false
+}
+
+/// Puts a track in the queue, before the one at `i`, or at the end.
+pub fn Player.enqueue(mut p: Player, i: u64, track: u64) {
+    p.queue.insert(std.num.min(i, p.queue.len()), track) ?? ()
+    p.queue_edits += 1
+}
+
+pub fn Player.unqueue(mut p: Player, i: u64) -> Option<u64> {
+    if i >= p.queue.len() { return .None }
+    p.queue_edits += 1
+    let track = p.queue[i]
+    let _ = p.queue.remove(i) ?? 0
+    .Some(track)
+}
+
+/// The end of a song is decoded together with the start of the next. This forgets the next, which goes back
+/// into the queue if it came from there, so that the song that is heard is the one to go on from. Says whether
+/// there was one, in which case `stream` is not that of the song that is heard.
+fn Player.step_back(mut p: Player) -> bool {
+    if p.segments.is_empty() { return false }
+    let ahead = p.starting || p.segments.len() > 1
+    if p.starting && p.stream is .Some(_) { if p.queued is .Some(track) { p.enqueue(0, track) } }
+    while p.segments.len() > 1 {
+        let s = p.segments[p.segments.len() - 1]
+        if s.queued { p.enqueue(0, s.track) }
+        p.segments.truncate(p.segments.len() - 1)
+    }
+    let heard = p.segments[0]
+    p.at = heard.at
+    p.queued = if heard.queued { .Some(heard.track) } else { .None }
+    p.starting = false
+    ahead
+}
+
 /// Stops, and forgets what was going to play.
 pub fn Player.stop(mut p: Player) needs { std.sys.Fs, WaveOut } {
     p.drop_stream()
     p.device.flush()
     p.segments.clear()
     p.starting = true
+    p.start_sample = 0
+    p.queued = .None
     p.state = .Stopped
 }
 
@@ -118,6 +187,17 @@ fn Player.start(mut p: Player, l: Library, at: u64, back: bool) needs { std.sys.
     p.stop()
     p.trouble = ""
     if at >= p.order.len() || !p.open_from(l, at, back) { return }
+    p.begin(l)
+}
+
+/// Starts at once with the first song in the queue.
+fn Player.start_queued(mut p: Player, l: Library) needs { std.sys.Fs, WaveOut } {
+    p.stop()
+    p.trouble = ""
+    if p.open_queued(l) { p.begin(l) }
+}
+
+fn Player.begin(mut p: Player, l: Library) needs { std.sys.Fs, WaveOut } {
     p.state = .Playing
     p.device.set_paused(false)
     p.pump(l)
@@ -125,28 +205,58 @@ fn Player.start(mut p: Player, l: Library, at: u64, back: bool) needs { std.sys.
 
 /// Plays this track now.
 pub fn Player.play(mut p: Player, l: Library, track: u64) needs { std.sys.Fs, WaveOut } {
+    let _ = p.step_back()
     let at = p.order.find_index({ x => x.to_u64() == track }) ?? return
     p.start(l, at, false)
 }
 
-/// The place in the order of the track that is heard, not of the one being decoded.
-fn Player.heard_at(p: Player) -> u64 {
-    if p.now() is .Some((track, _)) {
-        if p.order[p.at].to_u64() != track { return p.order.find_index({ x => x.to_u64() == track }) ?? p.at }
+/// Plays the song at `i` in the queue now. The others stay.
+pub fn Player.play_queued(mut p: Player, l: Library, i: u64) needs { std.sys.Fs, WaveOut } {
+    let track = p.unqueue(i) ?? return
+    let _ = p.step_back()
+    p.enqueue(0, track)
+    p.start_queued(l)
+}
+
+/// Is where an earlier session was: in this track, which came from the queue if there is a track `after` which
+/// it was put in between. Waits there.
+pub fn Player.resume(mut p: Player, l: Library, track: u64, second: u64, after: Option<u64>) needs { std.sys.Fs, WaveOut } {
+    p.stop()
+    let place = after ?? track
+    p.at = p.order.find_index({ x => x.to_u64() == place }) ?? return
+    if !p.open_track(l, track) { return }
+    if after is .Some(_) { p.queued = .Some(track) }
+    let t = l.tracks[track]
+    let sample = if second < t.seconds.to_u64() { second * t.rate.to_u64() } else { 0 }
+    if std.mem.replace(mut p.stream, .None) is .Some(s) {
+        let moved = try { s.seek(sample)?; true } catch { std.sys.IoError { .. } => false }
+        p.put_stream(move s)
+        if !moved { return p.stop() }
     }
-    p.at
+    p.start_sample = sample
+    p.state = .Paused
+    p.device.set_paused(true)
+    p.pump(l)
 }
 
 pub fn Player.next(mut p: Player, l: Library) needs { std.sys.Fs, WaveOut } {
-    let at = p.heard_at() + 1
+    let _ = p.step_back()
+    if !p.queue.is_empty() { return p.start_queued(l) }
+    let at = p.at + 1
     p.start(l, if at == p.order.len() && p.repeat is .All { 0u64 } else { at }, false)
 }
 
 /// Goes back to the start of the song, or to the one before if it has only just begun.
 pub fn Player.previous(mut p: Player, l: Library) needs { std.sys.Fs, WaveOut } {
     let .Some((track, sample)) = p.now() else { return }
-    let at = p.heard_at()
-    p.start(l, if sample > 3 * l.tracks[track].rate.to_u64() || at == 0 { at } else { at - 1 }, true)
+    let _ = p.step_back()
+    let begun = sample > 3 * l.tracks[track].rate.to_u64()
+    if p.queued is .Some(_) {
+        if !begun { return p.start(l, p.at, true) }
+        p.enqueue(0, track)
+        return p.start_queued(l)
+    }
+    p.start(l, if begun || p.at == 0 { p.at } else { p.at - 1 }, true)
 }
 
 pub fn Player.toggle_pause(mut p: Player) needs { WaveOut } {
@@ -166,10 +276,7 @@ pub fn Player.seek(mut p: Player, l: Library, second: u64) needs { std.sys.Fs, W
     let .Some((track, _)) = p.now() else { return }
     let t = l.tracks[track]
     if second >= std.num.max(t.seconds.to_u64(), 1) { return p.next(l) }
-    if p.order[p.at].to_u64() != track {
-        // The next song is already being decoded; go back to this one.
-        if !p.open_from(l, p.heard_at(), false) { return p.stop() }
-    } else if p.stream is .None && !p.open_from(l, p.at, false) { return p.stop() }
+    if (p.step_back() || p.stream is .None) && !p.open_track(l, track) { return p.stop() }
     let sample = second * t.rate.to_u64()
     let ok = if std.mem.replace(mut p.stream, .None) is .Some(s) {
         let moved = try { s.seek(sample)?; true } catch { std.sys.IoError { .. } => false }
@@ -184,15 +291,16 @@ pub fn Player.seek(mut p: Player, l: Library, second: u64) needs { std.sys.Fs, W
     // A reset device plays at once, so pause it again before it is given anything.
     p.device.set_paused(p.state is .Paused)
     p.segments.clear()
-    p.segments.push(Segment { frame: 0, track, sample })
+    p.segments.push(Segment { frame: 0, track, sample, at: p.at, queued: p.queued is .Some(_) })
     p.starting = false
     p.pump(l)
 }
 
 /// Moves on to the song after the one that was just decoded to its end.
 fn Player.advance(mut p: Player, l: Library) needs { std.sys.Fs } {
+    if p.open_queued(l) { return }
     if p.repeat is .One {
-        let _ = p.open_from(l, p.at, false)
+        let _ = p.open_track(l, p.decoding())
     } else if p.at + 1 < p.order.len() {
         let _ = p.open_from(l, p.at + 1, false)
     } else if p.repeat is .All {
@@ -236,6 +344,9 @@ pub fn Player.pump(mut p: Player, l: Library) needs { std.sys.Fs, WaveOut } {
     }
 }
 
+/// The track that `stream` is.
+fn Player.decoding(p: Player) -> u64 { if p.queued is .Some(track) { track } else { p.order[p.at].to_u64() } }
+
 fn Player.stream_layout(p: Player) -> Option<Layout> { if p.stream is .Some(s) { .Some(s.layout) } else { .None } }
 
 /// Fills `block`, from more than one song if they fit together, else with silence at the end.
@@ -246,7 +357,7 @@ fn Player.fill(mut p: Player, l: Library) needs { std.sys.Fs } fails { std.sys.I
     // Files without any sound could otherwise keep this going for ever.
     let empty: u64 = 0
     while at < p.block.len() && empty < 8 {
-        let track = p.order[p.at].to_u64()
+        let track = p.decoding()
         let from = at
         let .Some(layout) = p.stream_layout() else { break }
         if !p.device.fits(layout) { break }
@@ -257,9 +368,13 @@ fn Player.fill(mut p: Player, l: Library) needs { std.sys.Fs } fails { std.sys.I
         }
         if at > from {
             if p.starting {
-                p.segments.push(Segment { frame: p.device.written * p.device.frames + from / stride, track, sample: 0 })
+                p.segments.push(Segment { frame: p.device.written * p.device.frames + from / stride, track, sample: p.start_sample, at: p.at, queued: p.queued is .Some(_) })
                 p.starting = false
+                p.start_sample = 0
             }
+            let factor = factor_of(l.tracks[track], p.gain)
+            // Without it the sound stays exactly what is in the file.
+            if factor != 1.0 { amplify(mut p.block, from, at, factor) }
             empty = 0
         }
         if at < p.block.len() {

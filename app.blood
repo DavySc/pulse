@@ -9,9 +9,13 @@ pub linear struct App {
     player: Player
     spectrum: Spectrum
     cover: Cover = Cover {}
+    fade: Fade = Fade {}
     waveform: Waveform = Waveform {}
-    /// The list as shown: tracks, and a row above each album.
+    /// The list as shown: tracks, and a row above each album; or the queue.
     rows: Vec<u32> = []
+    in_queue: bool = false
+    /// The track that was selected when the queue came in sight.
+    selected_before: Option<u64> = .None
     selected: u64 = 0
     top: u64 = 0
     /// What the list is narrowed to, and whether it is being typed.
@@ -23,12 +27,30 @@ pub linear struct App {
     heard: Option<u64> = .None
     /// Where the volume is remembered; empty if nowhere.
     volume_file: str = ""
+    /// Where the session is kept, empty if nowhere, and what is in there.
+    session_file: str = ""
+    saved: Moment = Moment {}
     /// Where `draw` put things, for the mouse.
     place: Place = Place {}
 }
 
 @derive(Copy)
 struct Place { list_y: u64 = 0, list_h: u64 = 0, bar_x: u64 = 0, bar_y: u64 = 0, bar_w: u64 = 0, bar_h: u64 = 0, bars: u64 = 0 }
+
+/// What makes a session worth saving again.
+@derive(Copy, Eq)
+struct Moment {
+    track: Option<u64> = .None
+    second: u64 = 0
+    paused: bool = false
+    shuffled: bool = false
+    repeat: Repeat = .Off
+    gain: Gain = .Album
+    queue_edits: u64 = 0
+}
+
+/// While a song plays its place is saved once in this many seconds.
+const SAVE_SECONDS: u64 = 5
 
 fn is_album(row: u32) -> bool { row >= ALBUM_ROW }
 
@@ -59,6 +81,57 @@ fn App.set_volume(mut a: App, percent: u64, muted: bool) needs { std.sys.Fs, Wav
     if now != was { save_volume(a.volume_file, now) }
 }
 
+/// Goes on where the last session was, if `whole`, or else only takes its settings: a song asked for by name
+/// should not make the player forget where it was.
+pub fn App.remember_session(mut a: App, file: str, whole: bool) needs { std.sys.Fs, WaveOut } {
+    let s = load_session(file)
+    a.player.gain = s.gain
+    a.player.repeat = s.repeat
+    if !whole { return }
+    a.session_file = file.clone()
+    for path in s.queue { if a.library.find(path) is .Some(track) { a.player.enqueue(a.player.queue.len(), track) } }
+    if a.library.find(s.song) is .Some(track) { a.player.resume(a.library, track, s.second, a.library.find(s.after)) }
+    if s.shuffled {
+        a.player.shuffled = true
+        a.player.arrange(a.library.tracks.len(), std.perf.now_ns())
+    }
+    a.saved = a.moment()
+}
+
+fn App.moment(a: App) -> Moment {
+    let p = a.player
+    let m = Moment { paused: p.state is .Paused, shuffled: p.shuffled, repeat: p.repeat, gain: p.gain, queue_edits: p.queue_edits }
+    if p.now() is .Some((track, sample)) {
+        m.track = .Some(track)
+        m.second = sample / a.library.tracks[track].rate.to_u64()
+    }
+    m
+}
+
+/// Saves where the player is, if that changed. A failure is passed over.
+fn App.save_session(mut a: App, exactly: bool) needs { std.sys.Fs } {
+    if a.session_file.is_empty() { return }
+    let m = a.moment()
+    let second = m.second
+    if !m.paused && !exactly { m.second -= m.second % SAVE_SECONDS }
+    if m == a.saved { return }
+    a.saved = m
+    let p = a.player
+    let s = Session { gain: p.gain, shuffled: p.shuffled, repeat: p.repeat, second, queue: [a.library.path(track) for track in p.queue] }
+    if m.track is .Some(track) {
+        s.song = a.library.path(track)
+        if p.segments[0].queued { s.after = a.library.path(p.order[p.segments[0].at].to_u64()) }
+    }
+    save_text(a.session_file, s.show())
+}
+
+/// To call before `close`.
+pub fn App.finish(mut a: App) needs { std.sys.Fs } {
+    // A song from the queue that has not been heard yet is still to come.
+    let _ = a.player.step_back()
+    a.save_session(true)
+}
+
 /// The track in the selected row.
 fn App.selected_track(a: App) -> Option<u64> {
     if a.selected < a.rows.len() { .Some((a.rows[a.selected] & (ALBUM_ROW - 1)).to_u64()) } else { .None }
@@ -66,6 +139,48 @@ fn App.selected_track(a: App) -> Option<u64> {
 
 fn App.select_track(mut a: App, track: u64) {
     a.selected = a.rows.find_index({ r => r.to_u64() == track }) ?? a.selected
+}
+
+/// Shows the queue as it is now, with the row at `i` selected.
+fn App.list_queue(mut a: App, i: u64) {
+    a.rows = [track.to_u32() for track in a.player.queue]
+    a.selected = std.num.min(i, a.rows.len().saturating_sub(1))
+}
+
+fn App.show_queue(mut a: App, on: bool) {
+    if on == a.in_queue { return }
+    a.in_queue = on
+    a.top = 0
+    if on {
+        a.selected_before = a.selected_track()
+        a.list_queue(0)
+    } else {
+        a.rows.clear()
+        a.narrow()
+        if a.selected_before is .Some(track) { a.select_track(track) }
+    }
+}
+
+/// Puts the selected song at the end of the queue, or the songs of its album that are in the list.
+fn App.enqueue_selected(mut a: App, album: bool) {
+    let track = a.selected_track() ?? return
+    if !album { return a.player.enqueue(a.player.queue.len(), track) }
+    let from = a.selected
+    while from > 0 && !is_album(a.rows[from]) { from -= 1 }
+    for i in from + 1..a.rows.len() {
+        if is_album(a.rows[i]) { break }
+        a.player.enqueue(a.player.queue.len(), a.rows[i].to_u64())
+    }
+}
+
+/// Moves the selected song in the queue one place down, or up.
+fn App.shift_queued(mut a: App, down: bool) {
+    let i = a.selected
+    if (if down { i + 1 >= a.rows.len() } else { i == 0 || a.rows.is_empty() }) { return }
+    let track = a.player.unqueue(i) ?? return
+    let to = if down { i + 1 } else { i - 1 }
+    a.player.enqueue(to, track)
+    a.list_queue(to)
 }
 
 /// Lists the tracks that match, and keeps the selection where it was if it is still there.
@@ -100,7 +215,11 @@ fn App.move_by(mut a: App, by: i64) {
 }
 
 fn App.play_selected(mut a: App) needs { std.sys.Fs, WaveOut } {
-    if a.selected_track() is .Some(t) { a.player.play(a.library, t) }
+    let track = a.selected_track() ?? return
+    if a.in_queue {
+        a.player.play_queued(a.library, a.selected)
+        a.list_queue(a.selected)
+    } else { a.player.play(a.library, track) }
 }
 
 fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, WaveOut } {
@@ -115,13 +234,22 @@ pub fn App.tick(mut a: App) needs { std.sys.Fs, WaveOut } {
     let now: Option<u64> = if a.player.now() is .Some((track, _)) { .Some(track) } else { .None }
     if now != a.heard {
         if now is .Some(track) {
-            if a.heard is .None || a.heard == a.selected_track() { a.select_track(track) }
+            if a.in_queue {
+                if a.heard == a.selected_before { a.selected_before = .Some(track) }
+            } else if a.heard is .None || a.heard == a.selected_track() { a.select_track(track) }
             a.cover.load(a.library, track)
             a.waveform.start(a.library.path(track))
-        }
+            a.fade.start(Theme.of(a.cover.pixels))
+        } else { a.fade.start(Theme {}) }
         a.heard = now
     }
+    // The player takes songs from the front of the queue; stay on the same one.
+    if a.in_queue && a.rows.len() != a.player.queue.len() {
+        a.list_queue((a.selected + a.player.queue.len()).saturating_sub(a.rows.len()))
+    }
+    a.fade.step()
     a.waveform.step(WAVE_BUDGET_NS)
+    a.save_session(false)
 }
 
 pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, WaveOut } {
@@ -142,12 +270,17 @@ pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, WaveOut } 
     else if code == terminal.KEY_END { a.move_by(a.rows.len().to_i64()) }
     else if code == terminal.KEY_LEFT { a.seek_by(-5) }
     else if code == terminal.KEY_RIGHT { a.seek_by(5) }
+    else if code == terminal.KEY_TAB {
+        a.typing = false
+        a.show_queue(!a.in_queue)
+    } else if a.in_queue && !a.typing && code == terminal.KEY_DELETE { a.remove_queued() }
     else if code == terminal.KEY_ENTER {
         a.typing = false
         a.play_selected()
     } else if code == terminal.KEY_ESCAPE {
         a.typing = false
-        if !a.needle.is_empty() {
+        if a.in_queue { a.show_queue(false) }
+        else if !a.needle.is_empty() {
             a.needle = ""
             a.narrow()
         }
@@ -167,11 +300,25 @@ fn App.type_key(mut a: App, code: u32) {
     a.narrow()
 }
 
+fn App.remove_queued(mut a: App) {
+    let _ = a.player.unqueue(a.selected)
+    a.list_queue(a.selected)
+}
+
 fn App.command(mut a: App, code: u32) needs { std.sys.Fs, WaveOut } {
     match code {
         'q' => a.quit = true,
         '?' => a.help = true,
-        '/' => a.typing = true,
+        '/' => {
+            a.show_queue(false)
+            a.typing = true
+        },
+        'a' => if !a.in_queue { a.enqueue_selected(false) },
+        'A' => if !a.in_queue { a.enqueue_selected(true) },
+        'x' => if a.in_queue { a.remove_queued() },
+        'J' => if a.in_queue { a.shift_queued(true) },
+        'K' => if a.in_queue { a.shift_queued(false) },
+        'v' => a.player.gain = match a.player.gain { .Album => .Song, .Song => .Off, .Off => .Album },
         ' ' => if a.player.state is .Stopped { a.play_selected() } else { a.player.toggle_pause() },
         'j' => a.move_by(1),
         'k' => a.move_by(-1),
@@ -192,7 +339,10 @@ fn App.command(mut a: App, code: u32) needs { std.sys.Fs, WaveOut } {
         },
         'r' => a.player.repeat = match a.player.repeat { .Off => .All, .All => .One, .One => .Off },
         // To the song that plays.
-        'c' => if a.heard is .Some(track) { a.select_track(track) },
+        'c' => if a.heard is .Some(track) {
+            a.show_queue(false)
+            a.select_track(track)
+        },
         _ => (),
     }
 }

@@ -1,0 +1,47 @@
+/// ReplayGain: tags that say how much louder or softer a song or album should be, so that all sound alike.
+namespace pulse
+
+/// Which tags count. An album's keep its quiet songs quiet; a song's make every song as loud as the next.
+@derive(Copy, Eq, Show)
+pub enum Gain { Album, Song, Off }
+
+/// What to multiply the sound with for a tag such as "-7.89 dB", but not so much that the highest `peak` would
+/// be cut off; 0 if there is no such tag.
+fn gain_factor(gain: str, peak: str) -> f32 {
+    let db = number_in(gain) ?? return 0.0
+    if db < -60.0 || db > 60.0 { return 0.0 }
+    let f = std.f32.pow(10.0, db / 20.0)
+    let top = number_in(peak) ?? 0.0
+    if top > 0.0 { std.num.min(f, 1.0 / top) } else { f }
+}
+
+/// The number at the start of "+3.21 dB".
+fn number_in(s: str) -> Option<f32> {
+    let line = s.trim()
+    let end = line.find(" ") ?? line.len()
+    let from: u64 = if line.starts_with("+") { 1 } else { 0 }
+    if from >= end { return .None }
+    let n = std.num.parse_f32(line[from..end]) ?? return .None
+    if n > -1000.0 && n < 1000.0 { .Some(n) } else { .None }
+}
+
+fn factor_of(t: Track, g: Gain) -> f32 {
+    let f = match g {
+        .Album => if t.album_gain > 0.0 { t.album_gain } else { t.track_gain },
+        .Song => if t.track_gain > 0.0 { t.track_gain } else { t.album_gain },
+        .Off => 0.0f32,
+    }
+    if f > 0.0 { f } else { 1.0 }
+}
+
+/// Makes the 32-bit samples in `out` from `from` to `to` louder or softer. What would be too loud is cut off.
+fn amplify(mut out: [u8], from: u64, to: u64, factor: f32) {
+    let f = factor.to_f64()
+    let at = from
+    while at + 4 <= to {
+        let x = std.bytes.load_i32_le(out, at).to_f64() * f
+        let y = std.num.clamp(x, -2147483648.0, 2147483647.0).to_i64().to_i32()
+        std.bytes.store_u32_le_slice(mut out, at, y.to_u32())
+        at += 4
+    }
+}

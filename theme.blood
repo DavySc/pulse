@@ -1,0 +1,203 @@
+/// The colours. A cover brings its own: each colour of the house takes the cover's hue but keeps its
+/// brightness, so that everything stays as easy to read whatever the cover is.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub struct Theme {
+    ground: u32 = 0x140c0f
+    /// Under the selected row and the help.
+    raised: u32 = 0x2b1219
+    line: u32 = 0x3a2229
+    text: u32 = 0xf3e6e4
+    soft: u32 = 0xb8969a
+    faint: u32 = 0x74545b
+    accent: u32 = 0xe5304a
+    /// The song that plays, in the list.
+    playing: u32 = 0xff8f86
+    /// The part of the song that is still to come.
+    ahead: u32 = 0x57303a
+    /// The dot, at rest and on the beat.
+    rest: u32 = 0x6b1426
+    beat: u32 = 0xff6a6a
+    /// From the foot of a bar to its tip.
+    heat: [u32; 5] = [0x5a0f20, 0xa5162f, 0xe5304a, 0xff7a5c, 0xffd0a0]
+}
+
+/// The hue of the house, in degrees; the others are counted from it.
+const HOUSE_HUE: f32 = 351.0
+const HUES: u64 = 24
+/// How much further a fade is with each picture: it takes about half a second.
+const FADE_STEP: f32 = 0.07
+
+/// A hue in degrees, and how strong: 0 is grey, 1 is as strong as the house's own.
+@derive(Copy, Show)
+struct Tint { hue: f32 = 351.0, strength: f32 = 0.0 }
+
+/// The colour a part `t` (0 to 1) of the way from `a` to `b`.
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let x = ((a >> shift) & 255).to_f32()
+        let y = ((b >> shift) & 255).to_f32()
+        out |= (x + (y - x) * t).to_u32() << shift
+    }
+    out
+}
+
+pub fn Theme.warmth(th: Theme, t: f32) -> u32 {
+    let x = std.num.clamp(t, 0.0, 1.0) * (th.heat.len() - 1).to_f32()
+    let i = std.num.min(x.to_u64(), th.heat.len() - 2)
+    blend(th.heat[i], th.heat[i + 1], x - i.to_f32())
+}
+
+/// Red, green and blue from 0 to 1.
+fn parts(c: u32) -> (f32, f32, f32) {
+    ((c >> 16).to_f32() / 255.0, ((c >> 8) & 255).to_f32() / 255.0, (c & 255).to_f32() / 255.0)
+}
+
+/// Hue in degrees, saturation, and chroma: how far it is from grey.
+fn hue_of(c: u32) -> (f32, f32, f32) {
+    let (r, g, b) = parts(c)
+    let high = std.num.max(r, std.num.max(g, b))
+    let low = std.num.min(r, std.num.min(g, b))
+    let d = high - low
+    if d <= 0.0 { return (0.0, 0.0, 0.0) }
+    let h = if high == r { (g - b) / d } else if high == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    let sum = high + low
+    (turn(h * 60.0), d / (if sum > 1.0 { 2.0 - sum } else { sum }), d)
+}
+
+/// The same direction, from 0 to 360.
+fn turn(degrees: f32) -> f32 {
+    let d = degrees
+    while d < 0.0 { d += 360.0 }
+    while d >= 360.0 { d -= 360.0 }
+    d
+}
+
+fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
+    let c = (1.0 - std.num.max(2.0 * l - 1.0, 1.0 - 2.0 * l)) * s
+    let out: u32 = 0
+    for (shift, at) in [(16u32, 0.0f32), (8u32, 240.0f32), (0u32, 120.0f32)] {
+        // How near the hue is to this primary: whole within 60 degrees, nothing from 120 on.
+        let away = turn(h + at)
+        let near = std.num.clamp(2.0 - std.num.min(away, 360.0 - away) / 60.0, 0.0, 1.0)
+        out |= std.num.clamp((l - c / 2.0 + c * near) * 255.0 + 0.5, 0.0, 255.0).to_u32() << shift
+    }
+    out
+}
+
+/// How bright the eye finds it, 0 to 1.
+fn brightness(c: u32) -> f32 {
+    let (r, g, b) = parts(c)
+    0.2126 * std.f32.pow(r, 2.2) + 0.7152 * std.f32.pow(g, 2.2) + 0.0722 * std.f32.pow(b, 2.2)
+}
+
+/// The colour with another hue, and as bright as it was.
+fn retint(c: u32, t: Tint) -> u32 {
+    let (hue, saturation, _) = hue_of(c)
+    let h = turn(hue - HOUSE_HUE + t.hue)
+    let s = std.num.min(saturation * t.strength, 1.0)
+    let want = brightness(c)
+    let (low, high) = (0.0f32, 1.0f32)
+    for _ in 0..12 {
+        let mid = (low + high) / 2.0
+        if brightness(from_hsl(h, s, mid)) < want { low = mid } else { high = mid }
+    }
+    from_hsl(h, s, (low + high) / 2.0)
+}
+
+/// What a cover is like: the hue there is most of, for the ground, and the one that stands out most.
+fn tints(pixels: [u32]) -> (Tint, Tint) {
+    let mass: [f32; 24] = [0.0f32; 24]
+    let vivid: [f32; 24] = [0.0f32; 24]
+    for p in pixels {
+        let (h, _, chroma) = hue_of(p)
+        // What is nearly grey has a hue only by accident.
+        if chroma < 0.08 { continue }
+        let i = std.num.min((h / 360.0 * HUES.to_f32()).to_u64(), HUES - 1)
+        mass[i] = mass[i] + chroma
+        vivid[i] = vivid[i] + chroma * chroma * chroma
+    }
+    let n = std.num.max<u64>(pixels.len(), 1).to_f32()
+    let (m, much) = strongest(mass)
+    let (v, bright) = strongest(vivid)
+    // A small bright spot is enough for the accent; the ground is only as coloured as the cover is.
+    (Tint { hue: m, strength: std.num.min(much / n * 6.0, 1.0) }, Tint { hue: v, strength: std.num.min(bright / n * 150.0, 1.0) })
+}
+
+/// The hue with the most in it and beside it, and how much that is.
+fn strongest(bins: [f32]) -> (f32, f32) {
+    let n = bins.len()
+    let (best, at) = (0.0f32, 0u64)
+    for i in 0..n {
+        let sum = bins[(i + n - 1) % n] + bins[i] + bins[(i + 1) % n]
+        if sum > best {
+            best = sum
+            at = i
+        }
+    }
+    if best <= 0.0 { return (HOUSE_HUE, 0.0) }
+    // The middle of the three, by weight.
+    let lean = (bins[(at + 1) % n] - bins[(at + n - 1) % n]) / best
+    (turn((at.to_f32() + 0.5 + lean) * 360.0 / n.to_f32()), best)
+}
+
+/// The colours for a cover; without one, the house's own.
+pub fn Theme.of(pixels: [u32]) -> Theme {
+    let th = Theme {}
+    if pixels.len() == 0 { return th }
+    let (ground, accent) = tints(pixels)
+    th.ground = retint(th.ground, ground)
+    th.raised = retint(th.raised, ground)
+    th.line = retint(th.line, ground)
+    th.text = retint(th.text, ground)
+    th.soft = retint(th.soft, ground)
+    th.faint = retint(th.faint, ground)
+    th.ahead = retint(th.ahead, ground)
+    th.accent = retint(th.accent, accent)
+    th.playing = retint(th.playing, accent)
+    th.rest = retint(th.rest, accent)
+    th.beat = retint(th.beat, accent)
+    for i in 0..th.heat.len() { th.heat[i] = retint(th.heat[i], accent) }
+    th
+}
+
+fn Theme.mix(a: Theme, b: Theme, t: f32) -> Theme {
+    let th = Theme {
+        ground: blend(a.ground, b.ground, t)
+        raised: blend(a.raised, b.raised, t)
+        line: blend(a.line, b.line, t)
+        text: blend(a.text, b.text, t)
+        soft: blend(a.soft, b.soft, t)
+        faint: blend(a.faint, b.faint, t)
+        accent: blend(a.accent, b.accent, t)
+        playing: blend(a.playing, b.playing, t)
+        ahead: blend(a.ahead, b.ahead, t)
+        rest: blend(a.rest, b.rest, t)
+        beat: blend(a.beat, b.beat, t)
+    }
+    for i in 0..th.heat.len() { th.heat[i] = blend(a.heat[i], b.heat[i], t) }
+    th
+}
+
+/// The colours on the screen, on their way from one theme to the next.
+pub struct Fade {
+    from: Theme = Theme {}
+    to: Theme = Theme {}
+    /// 0 to 1.
+    part: f32 = 1.0
+}
+
+pub fn Fade.busy(f: Fade) -> bool { f.part < 1.0 }
+
+pub fn Fade.now(f: Fade) -> Theme { if f.part >= 1.0 { f.to } else { Theme.mix(f.from, f.to, f.part) } }
+
+pub fn Fade.start(mut f: Fade, to: Theme) {
+    if to == f.to { return }
+    f.from = f.now()
+    f.to = to
+    f.part = 0.0
+}
+
+pub fn Fade.step(mut f: Fade) { f.part = std.num.min(f.part + FADE_STEP, 1.0) }

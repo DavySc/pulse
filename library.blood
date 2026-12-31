@@ -18,6 +18,9 @@ pub struct Track {
     bits: u8
     rate: u32
     seconds: u32
+    /// What ReplayGain says to multiply the sound with; 0 if it says nothing.
+    track_gain: f32
+    album_gain: f32
 }
 
 pub struct Library {
@@ -54,7 +57,7 @@ fn leading_number(s: str) -> u16 {
     std.num.min<u64>(n, 65_535).to_u16()
 }
 
-struct Tags { title: str = "", artist: str = "", album_artist: str = "", album: str = "", year: u16 = 0, disc: u16 = 0, number: u16 = 0 }
+struct Tags { title: str = "", artist: str = "", album_artist: str = "", album: str = "", year: u16 = 0, disc: u16 = 0, number: u16 = 0, track_gain: f32 = 0.0, album_gain: f32 = 0.0 }
 
 /// Reads a Vorbis comment block, as far as it is whole.
 fn read_tags(d: [u8]) -> Tags {
@@ -64,6 +67,7 @@ fn read_tags(d: [u8]) -> Tags {
     if at + 4 > d.len() { return t }
     let n = std.bytes.load_u32_le(d, at).to_u64()
     at += 4
+    let (gain, peak, album_gain, album_peak) = ("", "", "", "")
     for _ in 0..n {
         if at + 4 > d.len() { break }
         let len = std.bytes.load_u32_le(d, at).to_u64()
@@ -72,8 +76,8 @@ fn read_tags(d: [u8]) -> Tags {
         let field = d[at..at + len]
         at += len
         let eq = std.bytes.find_byte(field, 0, len, '=')
-        // The longest name we know is ALBUMARTIST, and no value we show is long.
-        if eq == len || eq > 16 || len > 1024 { continue }
+        // The longest name we know is REPLAYGAIN_TRACK_GAIN, and no value we show is long.
+        if eq == len || eq > 21 || len > 1024 { continue }
         let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(field[0..eq]))
         let value = clean(std.text.from_utf8_lossy(field[eq + 1..]))
         if value.is_empty() { continue }
@@ -87,7 +91,13 @@ fn read_tags(d: [u8]) -> Tags {
         else if name == "date" || name == "year" { t.year = leading_number(value) }
         else if name == "discnumber" { t.disc = leading_number(value) }
         else if name == "tracknumber" { t.number = leading_number(value) }
+        else if name == "replaygain_track_gain" { gain = move value }
+        else if name == "replaygain_track_peak" { peak = move value }
+        else if name == "replaygain_album_gain" { album_gain = move value }
+        else if name == "replaygain_album_peak" { album_peak = move value }
     }
+    t.track_gain = gain_factor(gain, peak)
+    t.album_gain = gain_factor(album_gain, album_peak)
     t
 }
 
@@ -133,6 +143,8 @@ fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
         bits: f.bits
         rate: f.rate
         seconds
+        track_gain: t.track_gain
+        album_gain: t.album_gain
     }
     l.tracks.push(track)
     l.seconds += seconds.to_u64()
@@ -197,6 +209,14 @@ pub fn Library.sort(mut l: Library) {
 }
 
 pub fn Library.path(l: Library, i: u64) -> str { std.path.join(l.get(l.tracks[i].dir), l.get(l.tracks[i].file)) }
+
+/// The track with this path.
+pub fn Library.find(l: Library, path: str) -> Option<u64> {
+    if path.is_empty() { return .None }
+    let file = std.path.file_name(path) ?? path.clone()
+    for i in 0..l.tracks.len() { if l.get(l.tracks[i].file) == file && l.path(i) == path { return .Some(i) } }
+    .None
+}
 
 /// Whether the title, artist or album has `needle`, in any case.
 pub fn Library.matches(l: Library, i: u64, needle: str) -> bool {

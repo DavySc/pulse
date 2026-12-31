@@ -23,7 +23,11 @@ fn load_volume(file: str) -> Option<Volume> needs { std.sys.Fs } {
 
 /// Saves the volume. Music matters more than this, so a failure is passed over.
 fn save_volume(file: str, v: Volume) needs { std.sys.Fs } {
+    save_text(file, if v.muted { "${v.percent} mute\n" } else { "${v.percent}\n" })
+}
+
+fn save_text(file: str, text: str) needs { std.sys.Fs } {
     if file.is_empty() { return }
     std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".") ?? return
-    std.sys.Fs.write_atomic(file, if v.muted { "${v.percent} mute\n" } else { "${v.percent}\n" }) ?? ()
+    std.sys.Fs.write_atomic(file, text) ?? ()
 }

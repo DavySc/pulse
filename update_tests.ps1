@@ -91,6 +91,7 @@ try {
     Assert ((Test-Path $mark) -and (Get-Content $note) -eq "Updated from $version to 99.0.0.") 'pulse updates itself after it has ended'
 
     Set-Content (Join-Path $settings 'volume.txt') '70'
+    Set-Content (Join-Path $settings 'session.txt') 'gain album'
     Assert ((Run (Join-Path $dir 'install.ps1') -Remove -Dir $dir -Menu $menu -EnvKey $key) -eq 0) 'it can be removed'
     Assert (-not (Test-Path $dir) -and -not (Test-Path $settings)) 'nothing is left'
 } finally {
