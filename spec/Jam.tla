@@ -24,7 +24,8 @@ Rule(name) == Off # name
 
 VARIABLES
     h,          \* what the host knows and decides
-    held,       \* the songs each member has, their own and borrowed
+    held,       \* the songs each member has enough of to begin, their own and borrowed
+    whole,      \* the songs the host has all of
     at,         \* where each guest is by its own account: out, joining, in, lost
     view,       \* what each guest was last told
     told,       \* the entry each guest last said to be ready for
@@ -37,7 +38,7 @@ VARIABLES
     left,       \* what each guest may still do: asks, breaks
     bad         \* what went wrong, if it is something that happens and is gone
 
-vars == <<h, held, at, view, told, down, up, coming, going, cut, stuck, over, left, bad>>
+vars == <<h, held, whole, at, view, told, down, up, coming, going, cut, stuck, over, left, bad>>
 
 Own(m) == {s \in Songs : m \in Owners[s]}
 SongsIn(q) == {q[i].song : i \in 1..Len(q)}
@@ -53,6 +54,7 @@ Init ==
     /\ h = [queue |-> [i \in 1..Len(FirstQueue) |-> [id |-> i, song |-> FirstQueue[i]]], next |-> Len(FirstQueue) + 1,
             started |-> FALSE, playing |-> TRUE, ready |-> {}, here |-> Guests \ Late, lost |-> {}]
     /\ held = [m \in Members |-> Own(m)]
+    /\ whole = Own(Host)
     /\ at = [g \in Guests |-> IF g \in Late THEN "out" ELSE "in"]
     /\ view = [g \in Guests |-> IF g \in Late THEN Nothing ELSE Told(h)]
     /\ told = [g \in Guests |-> 0]
@@ -79,13 +81,13 @@ Purge(x) ==
     ELSE LET Stays(e) == OwnerIn(e.song, Present(x))
              first == Head(x.queue)
              rest == SelectSeq(Tail(x.queue), Stays)
-         IN IF Stays(first) \/ (x.started /\ first.song \in held[Host])
+         IN IF Stays(first) \/ (x.started /\ first.song \in whole)
             THEN [x EXCEPT !.queue = <<first>> \o rest]
             ELSE Pass([x EXCEPT !.queue = <<first>> \o rest])
 
 \* `hh` is what the host holds now, `off` whom nothing can reach, `sent` who is told in any case. `asis`: do not
 \* look whether the song can start. `wrong` is what else went wrong, or "".
-DecideWith(x, hh, off, sent, asis, wrong) ==
+DecideWith(x, hh, got, off, sent, asis, wrong) ==
     LET y == IF asis THEN x ELSE Look(x, hh)
         begins == y.started /\ (~h.started \/ Head(y.queue).id # Head(h.queue).id)
         song == Head(y.queue).song
@@ -95,12 +97,21 @@ DecideWith(x, hh, off, sent, asis, wrong) ==
               IF g \in y.here /\ g \notin off /\ at[g] # "out" /\ (Told(y) # Told(h) \/ g \in sent)
               THEN Append(down[g], [t |-> "state", v |-> Told(y)]) ELSE down[g]]
         /\ held' = [held EXCEPT ![Host] = Own(Host) \cup (hh \cap SongsIn(y.queue))]
+        /\ whole' = Own(Host) \cup (hh \cap got \cap SongsIn(y.queue))
         /\ bad' = IF bad # "" THEN bad
                   ELSE IF wrong # "" THEN wrong
                   ELSE IF begins /\ song \notin hh THEN "a song starts that the host does not have"
                   ELSE IF begins /\ early THEN "a song starts before everybody has it"
                   ELSE ""
-Decide(x, off, sent, asis, wrong) == DecideWith(x, held[Host], off, sent, asis, wrong)
+Decide(x, off, sent, asis, wrong) == DecideWith(x, held[Host], whole, off, sent, asis, wrong)
+
+\* What the host has the start of and will not get the rest of: nobody is sending it any more.
+Half(g) == {s \in held[Host] \ whole : \A k \in Guests \ {g} : s \notin going[k]}
+\* Someone goes, or is lost. A song that was cut off is not there, and cannot be played to its end.
+Without(x, g, asis) ==
+    LET hh == held[Host] \ Half(g)
+        y == IF x.queue # <<>> /\ x.started /\ Head(x.queue).song \in Half(g) THEN Pass(x) ELSE x
+    IN DecideWith(Purge(y), hh, whole, cut, {}, asis, "")
 
 Handle(g) ==
     /\ ~over /\ up[g] # <<>>
@@ -115,13 +126,12 @@ Handle(g) ==
                      THEN Decide([h EXCEPT !.here = @ \cup {g}, !.lost = @ \ {g}], cut \ {g},
                                  IF Rule("whoever is back is told all") THEN {g} ELSE {}, FALSE, "")
                      ELSE /\ down' = [down EXCEPT ![g] = Append(@, [t |-> "refused"])]
-                          /\ UNCHANGED <<h, held, bad>>
+                          /\ UNCHANGED <<h, held, whole, bad>>
              [] m.t = "bye" ->
-                  /\ Decide(Purge([h EXCEPT !.here = @ \ {g}, !.lost = @ \ {g}, !.ready = @ \ {g}]), cut, {},
-                            ~Rule("looks again when someone goes"), "")
+                  /\ Without([h EXCEPT !.here = @ \ {g}, !.lost = @ \ {g}, !.ready = @ \ {g}], g, ~Rule("looks again when someone goes"))
                   /\ cut' = cut
              \* Whoever has been given up on has nothing to say any more.
-             [] m.t \in {"ready", "skip", "playing", "add"} /\ g \notin h.here -> UNCHANGED <<h, down, held, bad, cut>>
+             [] m.t \in {"ready", "skip", "playing", "add"} /\ g \notin h.here -> UNCHANGED <<h, down, held, whole, bad, cut>>
              [] m.t = "ready" /\ g \in h.here ->
                   /\ Decide(IF h.queue # <<>> /\ (m.id = Head(h.queue).id \/ ~Rule("ready names the entry"))
                             THEN [h EXCEPT !.ready = @ \cup {g}] ELSE h, cut, {}, FALSE, "")
@@ -163,7 +173,7 @@ WaitedEnough ==
 HostNotices(g) ==
     /\ ~over /\ g \in cut /\ g \in h.here
     /\ LET x == [h EXCEPT !.here = @ \ {g}, !.lost = @ \cup {g}] IN
-        Decide(x, cut, {}, ~Rule("looks again when someone goes"), "")
+        Without(x, g, ~Rule("looks again when someone goes"))
     /\ HostRest /\ UNCHANGED <<going, cut>>
 
 HostGivesUp(g) ==
@@ -171,12 +181,14 @@ HostGivesUp(g) ==
     /\ Decide(Purge([h EXCEPT !.lost = @ \ {g}, !.ready = @ \ {g}]), cut, {}, FALSE, "")
     /\ HostRest /\ UNCHANGED <<going, cut>>
 
+\* First the start of a song comes in, and then the rest.
 HostGets(g, s) ==
     /\ ~over /\ s \in going[g]
-    /\ going' = [going EXCEPT ![g] = @ \ {s}]
-    /\ IF s \in SongsIn(h.queue)
-       THEN DecideWith(h, held[Host] \cup {s}, cut, {}, FALSE, "")
-       ELSE UNCHANGED <<held, h, down, bad>>
+    /\ IF s \notin SongsIn(h.queue)
+       THEN going' = [going EXCEPT ![g] = @ \ {s}] /\ UNCHANGED <<held, whole, h, down, bad>>
+       ELSE IF s \notin held[Host]
+       THEN UNCHANGED going /\ DecideWith(h, held[Host] \cup {s}, whole, cut, {}, FALSE, "")
+       ELSE going' = [going EXCEPT ![g] = @ \ {s}] /\ DecideWith(h, held[Host], whole \cup {s}, cut, {}, FALSE, "")
     /\ HostRest /\ UNCHANGED cut
 
 \* The host sends what a guest asks for, and only what is on or about to be.
@@ -185,19 +197,19 @@ HostSends(g, s) ==
     /\ s \in Window(view[g].queue) \cap Window(h.queue) \cap held[Host]
     /\ s \notin held[g] \cup coming[g]
     /\ coming' = [coming EXCEPT ![g] = @ \cup {s}]
-    /\ UNCHANGED <<h, held, at, view, told, down, up, going, cut, stuck, over, left, bad>>
+    /\ UNCHANGED <<h, held, whole, at, view, told, down, up, going, cut, stuck, over, left, bad>>
 
 HostEnds ==
     /\ MayEnd /\ ~over /\ over' = TRUE
     /\ down' = [g \in Guests |-> <<>>] /\ up' = [g \in Guests |-> <<>>] /\ going' = [g \in Guests |-> {}]
-    /\ held' = [held EXCEPT ![Host] = Own(Host)]
+    /\ held' = [held EXCEPT ![Host] = Own(Host)] /\ whole' = Own(Host)
     /\ at' = [g \in Guests |-> IF at[g] = "out" THEN "out" ELSE "lost"]
     /\ UNCHANGED <<h, view, told, coming, cut, stuck, left, bad>>
 
 -----------------------------------------------------------------------------
 (* A guest.                                                                  *)
 
-GuestRest == UNCHANGED <<h, stuck, over, bad>>
+GuestRest == UNCHANGED <<h, whole, stuck, over, bad>>
 Forget(g) ==    \* on leaving, whatever the way
     /\ at' = [at EXCEPT ![g] = "out"]
     /\ held' = [held EXCEPT ![g] = Own(g)]
@@ -285,7 +297,7 @@ Return(g) ==
 
 Stick(g) ==
     /\ g \in MayStick \ stuck /\ at[g] = "in" /\ stuck' = stuck \cup {g}
-    /\ UNCHANGED <<h, held, at, view, told, down, up, coming, going, cut, over, left, bad>>
+    /\ UNCHANGED <<h, held, whole, at, view, told, down, up, coming, going, cut, over, left, bad>>
 
 -----------------------------------------------------------------------------
 \* What the programs do by themselves, and must go on doing.
@@ -318,8 +330,11 @@ OnlyWhatIsQueued ==
     /\ ~over => held[Host] \subseteq Own(Host) \cup SongsIn(h.queue)
 
 \* No song waits in the queue whose owners have all gone. The one that is on may finish.
-OwnersAreThere ==
-    \A i \in 1..Len(h.queue) : OwnerIn(h.queue[i].song, Present(h)) \/ (i = 1 /\ h.started)
+OwnersAreThere == ~over =>
+    \A i \in 1..Len(h.queue) : OwnerIn(h.queue[i].song, Present(h)) \/ (i = 1 /\ h.started /\ h.queue[1].song \in whole)
+
+\* What plays is there to be played.
+PlaysWhatIsThere == (~over /\ h.started) => (h.queue # <<>> /\ Head(h.queue).song \in held[Host])
 
 \* When everybody who is here is ready, it plays: nobody sits in silence for someone who is lost.
 NoIdleWaiting == (~over /\ h.queue # <<>> /\ ~h.started /\ Head(h.queue).song \in held[Host]) => ~(h.here \subseteq h.ready)

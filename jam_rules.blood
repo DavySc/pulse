@@ -24,7 +24,8 @@ pub struct JamSong {
     name: u64
     /// Who has the file.
     owners: u8
-    /// Whether the host has all of it.
+    /// Whether the host has the start of it, enough to begin while the rest comes in, and whether it has all.
+    enough: bool
     whole: bool
 }
 
@@ -52,8 +53,12 @@ pub enum Event {
     Skip { who: u8, id: u32 },
     Want { who: u8, playing: bool },
     Add { who: u8, song: u64 },
-    /// The host has all of a song now.
+    /// The host has enough of a song to begin; has all of it; or will not get the rest from where it came.
+    Enough { song: u64 },
     Arrived { song: u64 },
+    Cut { song: u64 },
+    /// An owner turns out not to have the song any more.
+    Missing { who: u8, song: u64 },
     Ended,
     /// The song has been waited for long enough.
     Waited,
@@ -80,10 +85,12 @@ fn Jam.is_owned(j: Jam, name: u64) -> bool {
     if j.song(name) is .Some(s) { (s.owners & (JAM_HOST | j.here | j.lost)) != 0 } else { false }
 }
 
+fn Jam.is_owned_by(j: Jam, name: u64, who: u8) -> bool { if j.song(name) is .Some(s) { (s.owners & who) != 0 } else { false } }
+fn Jam.is_enough(j: Jam, name: u64) -> bool { if j.song(name) is .Some(s) { s.enough } else { false } }
 fn Jam.is_whole(j: Jam, name: u64) -> bool { if j.song(name) is .Some(s) { s.whole } else { false } }
 
 /// Whether the host may send this song to this guest.
-pub fn Jam.may_send(j: Jam, who: u8, song: u64) -> bool { (j.here & who) != 0 && j.shown.is_near(song) && j.is_whole(song) }
+pub fn Jam.may_send(j: Jam, who: u8, song: u64) -> bool { (j.here & who) != 0 && j.shown.is_near(song) && j.is_enough(song) }
 
 /// Takes in what happened. Everything the host decides is decided here, one event at a time.
 pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
@@ -112,11 +119,21 @@ pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
             j.next += 1
         },
         // What nobody waits for any more is not kept.
-        .Arrived { song } => if j.shown.has(song) { for s in mut j.songs { if s.name == song { s.whole = true } } },
+        .Enough { song } => if j.shown.has(song) { j.mark(song, true, false) },
+        .Arrived { song } => if j.shown.has(song) { j.mark(song, true, true) },
+        .Cut { song } => if !j.is_whole(song) {
+            j.mark(song, false, false)
+            // It cannot be played to its end.
+            if j.shown.started && j.shown.queue[0].song == song { j.pass() }
+        },
+        .Missing { who, song } => {
+            for s in mut j.songs { if s.name == song { s.owners &= ~who } }
+            j.drop_orphans()
+        },
         .Ended => if j.shown.started { j.pass() },
         .Waited => if !j.shown.queue.is_empty() && !j.shown.started {
             // Without the song there is nothing to start.
-            if j.is_whole(j.shown.queue[0].song) { j.shown.started = true } else { j.pass() }
+            if j.is_enough(j.shown.queue[0].song) { j.shown.started = true } else { j.pass() }
         },
     }
     j.start_if_ready()
@@ -126,6 +143,15 @@ pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
 
 /// Whether this entry is the one that is on, or that is waited for.
 fn Jam.is_on(j: Jam, id: u32) -> bool { !j.shown.queue.is_empty() && j.shown.queue[0].id == id }
+
+fn Jam.mark(mut j: Jam, song: u64, enough: bool, whole: bool) {
+    for s in mut j.songs {
+        if s.name == song {
+            s.enough = enough
+            s.whole = whole
+        }
+    }
+}
 
 /// Goes on to the next song, which waits its turn.
 fn Jam.pass(mut j: Jam) {
@@ -137,7 +163,7 @@ fn Jam.pass(mut j: Jam) {
 /// Those whose connection broke are not waited for.
 fn Jam.start_if_ready(mut j: Jam) {
     if j.shown.queue.is_empty() || j.shown.started { return }
-    if (j.here & ~j.ready) == 0 && j.is_whole(j.shown.queue[0].song) { j.shown.started = true }
+    if (j.here & ~j.ready) == 0 && j.is_enough(j.shown.queue[0].song) { j.shown.started = true }
 }
 
 /// Takes the songs from the queue whose last owner has left. The one that is on may finish, if it is all here.
@@ -152,7 +178,10 @@ fn Jam.drop_orphans(mut j: Jam) {
 
 /// Borrowed songs that are not in the queue are not kept.
 fn Jam.forget(mut j: Jam) {
-    for s in mut j.songs { if (s.owners & JAM_HOST) == 0 && !j.shown.has(s.name) { s.whole = false } }
+    for s in mut j.songs { if (s.owners & JAM_HOST) == 0 && !j.shown.has(s.name) {
+        s.enough = false
+        s.whole = false
+    } }
 }
 
 @derive(Copy, Eq, Hash, Show)
