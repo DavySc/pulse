@@ -1,6 +1,6 @@
 # Listening together: the design of a jam
 
-Second draft, 31 December 2026, against pulse 0.4.0. Nothing here is built. **Assumption** marks what was not measured
+Third draft, 31 December 2026, against pulse 0.4.0. Nothing here is built. **Assumption** marks what was not measured
 or looked up; section 10 lists what to find out first.
 
 The first draft let everybody play only their own files. That changed with this wish:
@@ -11,8 +11,12 @@ The first draft let everybody play only their own files. That changed with this 
 
 **In short.** In a jam everybody sees one library: the songs of all who are there. Anyone can pick anything. What you
 lack is sent to you while it is needed, stays in memory, and is gone when you leave. One pulse, the host, keeps the
-order of things and passes the songs on. The first version works at home, or between homes over a private network
-such as Tailscale, which also encrypts. Two things need attention before building: whether sending music like this
+order of things and passes the songs on. It works at home, and between homes over a private network such as Tailscale,
+which friends install themselves and which also encrypts. pulse has no server.
+
+**Only music that pulse can see can be reached** (section 8.3). pulse can promise that for itself, but not for the
+private network: Tailscale's standard rules let a friend knock on *every* door of a shared computer. The host has to
+change one rule, once (section 8.4). Before building, two more things need attention: whether sending music like this
 is allowed (section 7), and the host's upload speed (section 2.2).
 
 ## 1. The experience
@@ -69,27 +73,49 @@ With four people, three of whom lack a song of 1 Mbit/s:
 A song of another member first has to reach the host, which adds the owner's upload. An hour of music to three
 listeners is about 1.4 GB.
 
-**Recommendation: through the host.** It keeps one connection for each guest, one place that decides who gets what,
-and guests need nobody's permission in their own firewall. Its price is that the one with the fastest *upload* should
-host, and that 5 Mbit/s allows little more than three listeners. Songs name their sources by member, so direct sending
-can come later without changing the rest.
+**First version: through the host. Later: directly where the network allows it, without anybody having to choose.**
+Direct sending was wished for, not required, and going through the host is needed in any case, because in the setup
+that is safest and simplest guests cannot reach each other (section 2.3). It also keeps one place that decides who gets
+what. Its price is that the one with the fastest *upload* should host, and that 5 Mbit/s allows little more than three
+listeners.
 
-### 2.3 How do people in different homes reach each other?
+Direct sending then comes on top (step 3). The host tells a listener where the owner is and gives both a ticket for
+that one pair. If there is no connection within 2 seconds, the song comes through the host as before, and pulse
+remembers that for the rest of the jam. It has a price: members then see each other's address, and each owner must let
+others in, in Windows Firewall and in the private network. The rules of section 3 stay the same, since they are about
+who *has* a song and not how it came.
 
-A home router lets connections out but not in. This is still open, and sending music changes the balance:
+### 2.3 How do people in different homes reach each other? (settled: a private network)
 
-| | For | Against |
+A home router lets connections out but not in. For the friends this is meant for, installing an app such as Tailscale
+is fine. So at home pulse connects directly, and between homes over that network. A relay of our own is only a
+possible later step. It would carry all music twice, some 2 GB an hour for four people, and make whoever runs it pass
+on other people's music. Opening a port in the router is not supported (section 8.2).
+
+Friends each have their own Tailscale account. There are two ways to bring them together, and they differ in who can
+reach whom:
+
+| | **The host shares one computer** | Everybody in one network |
 |---|---|---|
-| **A private network**, such as Tailscale or WireGuard | no server to run; **encrypts everything**; songs usually go straight from home to home | each friend installs it once |
-| A relay of our own | friends only paste a code | someone pays for **all music twice**: in, and out to each listener, some 2 GB an hour for four people; and that party then passes on other people's music, see section 7 |
-| Hole punching | no traffic through a server | still needs a meeting point on the internet, and a relay when it fails, which was [about 30%](https://arxiv.org/abs/2510.27500) in one large measurement of another network |
-| A port opened in the router | nothing to install | open to the whole internet, with cryptography that is not ready for that |
+| How | the host [shares](https://tailscale.com/docs/features/sharing) the computer that pulse runs on, by a link | the host [invites](https://tailscale.com/docs/features/sharing/how-to/invite-any-user) each friend into their own network |
+| Friends reach | "only the shared machine in your tailnet, and nothing else" | each other's computers, and all others of the host, by [the standard rule](https://tailscale.com/docs/reference/examples/acls) |
+| Host reaches friends | no: a shared machine "cannot start connections" | yes |
+| Guests reach each other | no, as I read the first line; not said in so many words | yes |
+| Songs directly from owner to listener | only if those two also share with each other | yes |
+| Free plan | sharing is in all plans | [6 people](https://tailscale.com/docs/account/manage-plans/free-plans-discounts) in one network |
+| Who is in charge | each of their own computers | the host, also of the rules for the friends' computers |
 
-When Tailscale finds no direct way it uses its own relays, which
+**Recommendation: the host shares one computer.** Nothing of the *guests* can be reached at all, only the host has
+something to set up, and nobody hands their computer to another's rules. pulse fits this: guests always connect to
+the host, never the other way. The one-network way is for a fixed group that wants direct sending later.
+
+A link can be used once and [expires in 30 days](https://tailscale.com/docs/features/sharing) if unused. Sharing stays
+until the host takes it back, so it is done once for each friend, not for each jam.
+
+When Tailscale finds no direct way it uses its own relays, still encrypted, which
 [limit the speed](https://tailscale.com/docs/reference/derp-servers) to be fair to all. That can be too slow for
-music. pulse should measure the speed on joining and say so.
-
-**Recommendation: a private network**, more strongly than in the first draft.
+music. `tailscale status` [shows](https://tailscale.com/docs/reference/connection-types) "direct" or "relay"; pulse
+measures the speed on joining and says so if it is too low.
 
 ### 2.4 Who controls the music?
 
@@ -127,8 +153,8 @@ listener a setting "my sound is late by … ms".
 
 ### 3.2 Starting and joining
 
-1. `pulse --jam` (or a key) says how many songs will be shared, opens a port and shows an invite code: a version, one to
-   three addresses with the port, and a random secret of 80 bits. That is about 29 characters for one address.
+1. `pulse --jam` (or a key) says how many songs will be shared, opens port 7857 and shows an invite code: a version,
+   one to three addresses, and a random secret of 80 bits. That is about 25 characters for one address.
 2. The guest runs `pulse --join CODE`. It too first sees how many of *its* songs will be shared.
 3. Both prove that they know the secret without sending it (section 8.2).
 4. **The host sees the name and lets them in with a key.** A leaked code alone does not open anybody's library.
@@ -136,6 +162,12 @@ listener a setting "my sound is late by … ms".
 
 Someone who joins in the middle of a song starts when enough of it has arrived. Nobody waits for them; they count from
 the next song on.
+
+**One fixed port, TCP 7857.** A rule in the private network has to name the port, and with a random one it would have to
+allow all of them. The number is [not assigned](https://www.iana.org/assignments/service-names-port-numbers/) to
+anything. That others can guess it matters little: a port is not a secret, and the secret and the host's yes keep
+people out. If another program has the port, pulse says so and does not quietly take another. Only the host opens it,
+and only while the jam lasts.
 
 ### 3.3 How messages look
 
@@ -147,7 +179,7 @@ line for each field, `name value`. pulse keeps its session in the same way (`ses
 something is wrong, and unknown ones are easy to pass over. JSON would need a full and careful reader for untrusted
 input; a binary form saves little, since the music is what takes room.
 
-On the song connection each piece has a fixed head (song number, 4 bytes; place in the song, 8; length, 4) and at most
+On the song connection each piece has a fixed head (song, 8 bytes; place in the song, 8; length, 4) and at most
 65,536 bytes of sound.
 
 ### 3.4 Messages
@@ -163,7 +195,7 @@ Times are whole microseconds of jam time, unless noted. Positions are samples.
 | `refused` | host | `reason` (`version`, `code`, `full`, `declined`), `protocol` | no, and why |
 | `ping`, `pong` | guest, host | `sent`; `sent`, `received`, `answered` | section 4.1 |
 | `share` | guest | `part`, `last`, then albums and songs | my library, in parts |
-| `library` | host | the same, with song numbers and owners | what has been added |
+| `library` | host | the same, with owners | what has been added |
 | `people` | host | for each: `member`, `name`, `status` (`here`, `loading`, `lost`), `upload` | who is there; a member gone means their songs are gone |
 | `state` | host | `revision`, `playing`, `current` (entry), `sample`, `at` (or `waiting` with members), `next`, `next_at` | all there is to know in order to play |
 | `queue` | host | `revision`, then entries | what comes later; sent when it changes |
@@ -177,8 +209,9 @@ Times are whole microseconds of jam time, unless noted. Positions are samples.
 `state` means: *at jam time `at`, sample `sample` of `current` is heard; from there it goes on at normal speed, or
 stands still if not playing.* If it says `waiting`, the song has not started and has no `at` yet.
 
-A **song** has a number for the length of the jam. An **entry** is a song in the queue, and has a number of its own,
-since a song can be in the queue twice. Neither number is used again.
+A **song** is known by 16 random hexadecimal digits, which its owner makes up anew for every jam. They say nothing about
+the file, and one from an earlier jam fits nothing; with plain counting it would fit some *other* song. An **entry** is
+a song in the queue. It has a number of its own from the host, never used again, since a song can be in the queue twice.
 
 What one can **ask**: `skip` (`entry`: "I am done with *this* song"), `back` (`entry`), `seek` (`entry`, `sample`),
 `set_playing` (`playing`), `play` (`song`: now), `add` (`song`, `before`), `remove` and `move` (`entry`, `before`).
@@ -249,8 +282,8 @@ an answer that nobody could give any more.
 
 They are searches I wrote for this, not TLA+ or Alloy, and no proof for more people or songs. They say **nothing**
 about clocks, sound, speed, songs that have partly arrived, `seek`, `play`, `back`, adding to and changing the queue,
-songs with two owners, joining, a connection that comes back within 30 seconds *while songs are being sent*, or a host that leaves.
-Each looks at its own rules; the two were not checked together.
+songs with two owners, joining, a connection that comes back within 30 seconds *while songs are being sent*, or a host
+that leaves. Each looks at its own rules; the two were not checked together.
 
 ### 3.9 Versions
 
@@ -327,11 +360,11 @@ only in a jam, and the README must say so.
 ### 5.1 One list out of many
 
 Each guest sends its list to the host in the background, album by album: title, artist, year, format, and for each
-song its title, number, length, size, ReplayGain values and fingerprint. The host gives every song a number and passes
-the list on.
+song its random name (section 3.4), title, track number, length, size, ReplayGain values and fingerprint. The host
+passes the list on. When a song has several owners it keeps the names that each of them gave it, and shows one.
 
-- **Size.** 10,000 songs take about 0.9 MB (counted on a made-up list with ordinary lengths). With four people of
-  10,000 songs each, the host sends about 11 MB, less than one song. So the whole list is sent, and searching it stays
+- **Size.** 10,000 songs take about 1 MB (counted on a made-up list with ordinary lengths). With four people of
+  10,000 songs each, the host sends about 13 MB, less than one song. So the whole list is sent, and searching it stays
   instant; asking others for each search would be slower and more work.
 - **The same song twice.** FLAC files carry an MD5 of the decoded sound, which `read_layout` already reads into
   `Layout.info`. The same MD5, rate, channels, bits and length is one song with several owners, and each owner plays
@@ -347,13 +380,14 @@ the list on.
 **What this reveals.** Everybody in the jam sees the artists, titles and albums of everybody else, which says a good
 deal about a person. That is the wish, but it must not come as a surprise. So before going live pulse says "3,412
 songs will be visible to everyone in this jam". **Keeping things out:** the first version shares only the folder given
-with `--share`, or else the whole library; later, a key on an album keeps it out for good. File names, folders,
-comments and other tags are never sent.
+with `--share`, or else all that this pulse was started with; later, a key on an album keeps it out for good. File
+names, folders, comments and other tags are never sent.
 
 ### 5.2 What is sent of a song
 
 Not the file itself. Tags can hold things nobody meant to share, such as a buyer's name. The owner sends a small new
-FLAC file: the mark `fLaC`, STREAMINFO, and the frames as they are. Everything else pulse shows is in the list already.
+FLAC file: the mark `fLaC`, STREAMINFO, and the frames as they are, up to the last sample. Comments, pictures, padding,
+and anything that some program put behind the sound stay behind. Everything else pulse shows is in the list already.
 The cover is sent as the 64 by 64 pixels that `cover.blood` keeps, so that nobody has to decode a picture from
 someone else. The waveform is computed at the listener.
 
@@ -425,7 +459,7 @@ more than "pulse does not keep it".
 | also owned by someone who is there | stays |
 
 Strictly, the song that is on should stop too. Cutting off the music for everybody because one person goes to bed
-seems worse than the few minutes it lasts. This is a choice, see the end of section 9.
+seems worse than the few minutes it lasts. This is a proposal and not yet decided, see the end of section 9.
 
 ### 6.3 Everything else
 
@@ -493,7 +527,7 @@ of this makes something allowed that is not.
 | Someone on the network between | **everything, the music and the lists too**, unless the network encrypts |
 
 Never sent: file names, folders, other tags, the full-size cover, what someone kept out, or what they play outside a
-jam. The name is what the person types; pulse does not take it from Windows.
+jam. Section 8.3 is about what can be *reached*. The name is what the person types; pulse does not take it from Windows.
 
 ### 8.2 Encryption and who gets in
 
@@ -502,10 +536,12 @@ Blood's own site says: "cryptography and TLS are unaudited. do not use them in p
 are libraries and music on it.
 
 - **pulse only takes part on networks that are private.** The host accepts connections only from addresses of home
-  networks (10.x, 172.16 to 172.31, 192.168.x) and of the private network (Tailscale uses 100.64 to 100.127; to be
-  checked, and IPv6 likewise). Someone who opens a port in their router still gets no jam with the open internet. This
-  is a limit in the program, not a line in a manual.
-- **Between homes the private network encrypts.** At home nothing does. On your own Wi-Fi that is the trust you have in
+  networks (10.x, 172.16 to 172.31, 192.168.x) and of Tailscale
+  ([100.64 to 100.127](https://tailscale.com/docs/concepts/tailscale-ip-addresses), and
+  [fd7a:115c:a1e0::/48](https://tailscale.com/docs/reference/reserved-ip-addresses)). Someone who opens a port in their
+  router still gets no jam with the open internet. This is a limit in the program, not a line in a manual.
+- **Between homes the private network encrypts**, [from end to end](https://tailscale.com/docs/concepts/tailscale-encryption),
+  also over Tailscale's relays. At home nothing does. On your own Wi-Fi that is the trust you have in
   who is on it. On that of a hotel, a school or an office it is not good enough, and pulse should say so when it
   starts a jam.
 - **Who gets in** takes three things: reach, the secret, and the host's yes. Both sides send an HMAC-SHA-256 of the
@@ -516,7 +552,105 @@ are libraries and music on it.
   two computers without a certificate should trust each other through the invite code has to be worked out, and looked
   at by someone who does this for a living. Do not put one together from loose parts.
 
-### 8.3 Input from others
+### 8.3 Only music that pulse can see
+
+> Only music files visible to pulse should be reachable.
+
+This is a requirement, and everything else gives way to it. "Visible to pulse" means the FLAC files in its library:
+those it found in the folders or files it was started with, or fewer with `--share`. The design keeps to it like this:
+
+1. **No path ever comes from outside.** One asks for a song by the random name it has in this jam. The owner's pulse
+   looks that up in a table in its own memory, made when the jam began. The table leads to a track, and only the
+   library leads from there to a file. What is not in the table does not exist.
+2. **No path ever goes outside.** Lists hold tags and lengths. There is no message for folders or file names. If a file
+   has no title tag, pulse now shows the *file name* as the title, and the *folder name* as the album (`Library.push`).
+   In a jam it says "Untitled" and "Unknown album" instead. `Track` has to remember which it was.
+3. **Only sound.** What is sent is made up of STREAMINFO and frames (section 5.2). When it opens the file, the owner's
+   pulse checks that it still is the song from the list, with the same STREAMINFO. If not, the answer is `gone`. So a
+   file that was put in its place later is not sent.
+4. **Only what is on or about to be.** A song is sent when it is the current one or one of the next two in the queue.
+   Nobody can fetch a library unseen: what is asked for is on everybody's screen.
+5. **Only members, only now, only reading.** Nothing is sent before the host's yes. The table is thrown away when the
+   jam ends. No message can write, change, delete or start anything; asking to play something changes the queue only.
+
+**What this does not cover.** pulse itself can read whatever its user can. If a fault in it let someone take it over,
+these rules would not hold. That is why the code that handles input is to be small, and is tested the hardest.
+
+**Tests, which must pass before a first release:**
+
+| Ask for or send | Must happen |
+|---|---|
+| a song name that was never given out; one from an earlier jam; one of a song kept out by `--share` | the same answer for all, `gone`, and no file is opened |
+| a path, `..`, a drive letter, a network path or a null byte where a song name belongs | the connection closes, and no file is opened |
+| a song that is in the list and not in the queue | `gone` |
+| a part before the start, past the end, or with a length that overflows | the connection closes |
+| anything but `hello` before the proof; a song before the host's yes, with a wrong ticket, or after `bye` | the connection closes |
+| cut-off messages, too long ones, text that is not UTF-8, unknown messages, random bytes | never a crash or a hang; only an unknown *message* is passed over |
+| a file replaced, removed or cut short after the list was made | `gone`, and the jam goes on |
+| a file with a private comment, a picture, and text behind the sound | none of that is in what was sent |
+| a file without tags | neither its name nor its folder is in any message |
+| all that is sent in a whole jam, searched for the path of the library and the Windows user name | not found |
+
+"No file is opened" can be tested directly: in Blood all access to files goes through `std.sys.Fs`, which functions have
+to declare (`needs`). The code that reads messages must do without it. Whether a test can put a counting stand-in there
+is to be checked.
+
+### 8.4 The private network: limit it to pulse
+
+**Read this before sharing a computer.** With Tailscale's
+[standard rules](https://tailscale.com/docs/reference/examples/acls) (`"src": ["*"]`, `"dst": ["*:*"]`), a friend to whom
+you share your computer can try *every* port on it, not only pulse's. The documentation counts friends you share with
+[among that `*`](https://tailscale.com/docs/reference/syntax/policy-file). pulse cannot prevent this.
+
+**The host does this once.** Guests need none of it: they share nothing, so nothing of theirs can be reached.
+
+1. Open [Access controls](https://console.tailscale.com/admin/acls) in Tailscale, and there the text of the policy.
+2. Take out the rule that allows everything (the part `"acls": [...]`, or a `grants` rule with only stars). Rules only
+   add: as long as that one is there, the new ones limit nothing.
+3. Put this in its place, and save:
+
+   ```json
+   "grants": [
+     { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
+     { "src": ["autogroup:shared"], "dst": ["*"], "ip": ["tcp:7857"] }
+   ],
+   ```
+
+   The first line keeps your own devices working as before. The second is for everybody you share something with: only
+   pulse's port, and only on the computer you shared.
+4. Only then share the computer: Machines, the computer, Share, and send the link.
+5. Let a friend check. In PowerShell, with your computer's Tailscale address:
+
+   ```
+   Test-NetConnection 100.x.y.z -Port 7857    # True, while a jam is on
+   Test-NetConnection 100.x.y.z -Port 445     # must be False: Windows file sharing
+   Test-NetConnection 100.x.y.z -Port 3389    # must be False: Remote Desktop
+   ```
+
+These lines follow the documented form, but **I have not tried them**; that is part of step 0. If you share other things
+with other people through Tailscale, the second line limits those too, and they need a line of their own.
+
+**If you skip it,** whatever listens on your computer and is let through by Windows Firewall can be reached by those
+friends: Windows file sharing and Remote Desktop if they are on, a media server, a program under development. Most ask
+for a password, and some do not. No other computer of yours is reachable, and strangers still cannot get in. I found
+nothing in Tailscale's documentation about whether Windows Firewall stops its traffic, so do not count on it.
+
+**With everybody in one network** it is wider still: by default each member can reach every port of every computer in
+it, in both directions. Then the first line has to become `"dst": ["autogroup:self"]`, so that everybody reaches only
+their own devices, and the second `"src": ["autogroup:member"]`.
+
+**To stop a friend's access,** take back the share in Tailscale. Leaving a jam does not do that. To close everything for
+a while, untick
+["Allow incoming connections"](https://tailscale.com/kb/1072/client-preferences) in Tailscale's menu; then no jam can be
+hosted either.
+
+**How pulse helps.** `pulse --jam` shows this advice the first time, with the lines ready to copy. Later, a host could
+ask a guest's pulse to try ports 445 and 3389 and report. Only when the host asks: trying someone's ports unasked is
+not polite.
+
+At home none of this changes anything: who is on your Wi-Fi can already try those ports.
+
+### 8.5 Input from others
 
 Friends too can have a version with a fault, or a broken file.
 
@@ -527,23 +661,24 @@ Friends too can have a version with a fault, or a broken file.
 - Check each length before making room for it, and that text is UTF-8. A connection that breaks a rule is closed.
 - Before the host's yes: small messages only, and at most 4 waiting connections.
 - Limits: 6 members, 100,000 songs each, 200 entries, 200 bytes for each text, 10 requests a second.
-- A guest can only ask for songs that are in the shared list, by number. **No message holds a path**, and a number that
-  is not shared gets no answer. Otherwise a jam would be a way to read files.
 - All text goes through `clean`, since control characters could take over the terminal.
 
 ## 9. In steps
 
-**Step 0: find out.** Three things can stop this, so they come before any building:
+**Step 0: find out.** Four things can stop this, so they come before any building:
 
 1. The question of section 7, put to someone who knows.
 2. Does Blood's networking work on Windows, with threads, at 10 Mbit/s and more, without a stutter in the music?
 3. Two computers and one song: how far apart are they after a start at an agreed time, and after 30 minutes?
+4. Two Tailscale accounts: does the setup of section 8.4 let pulse's port through and nothing else? Can a host's
+   computer without administrator rights let guests in through Windows Firewall?
 
 **Step 1: the smallest useful version.** Two or three people on a home or private network. Invite code and the host's
-yes. The whole shared list with owners, or one folder with `--share`. Pick, add, skip, pause. The FLAC through the host,
-the current and the next song ahead, waiting until all are ready. Correcting drift. Everything dropped on leaving, and
-no session saved. Without: jumping within a song, changing the queue's order, covers, coming back after a lost
-connection (that is leaving, and then joining again).
+yes. The whole shared list with owners, or one folder with `--share`. Pick, add, skip, pause. The FLAC through the
+host, the current and the next song ahead, waiting until all are ready. Correcting drift. Everything dropped on
+leaving, and no session saved. All of section 8.3 with its tests, and the advice of 8.4: these are not for later.
+Without: jumping within a song, changing the queue's order, covers, coming back after a lost connection (that is
+leaving, and then joining again).
 
 One could start smaller, with only one's own files as in the first draft. It would test clocks and control without
 section 7. But it is not what is wanted, so I see it as a test build on the way and not as a version for others.
@@ -551,13 +686,18 @@ section 7. But it is not what is wanted, so I see it as a test build on the way 
 **Step 2: comfort.** Coming back within 30 seconds, jumping, the order of the queue, covers, keeping albums out,
 the delay setting for Bluetooth, finding jams on the home network, 6 people.
 
-**Step 3: when the host's line is too slow.** Directly from the owner to each listener, or a lossy form.
+**Step 3: directly from owner to listener,** where the network allows it, and otherwise through the host as before. It
+makes a slow host less of a problem. If that is not enough, a lossy form.
 
-**Step 4: only if wanted.** The jam goes on when the host leaves; encryption by pulse itself; easier joining between
-homes; tighter timing for loudspeakers.
+**Step 4: only if wanted.** The jam goes on when the host leaves; encryption by pulse itself; a relay, for friends
+who cannot use a private network; tighter timing for loudspeakers.
 
-**Choices that are open:** how homes connect (2.3), whether the song that is on may finish when its owner leaves
-(6.2), whether everything is shared unless kept out, or nothing unless chosen (5.1).
+**Settled by the user:** one shared library in a jam, access that ends on leaving, everybody curates, a private network
+between homes, only music that pulse can see.
+
+**Still open:** whether the song that is on may finish when its owner leaves (6.2; proposed: yes), and whether
+everything is shared unless kept out, or nothing unless chosen (5.1; proposed: everything, with the number shown
+first).
 
 ## 10. To find out first
 
@@ -576,3 +716,4 @@ comes from its published documentation for 0.0.26, in which Windows is called ex
 7. How many songs of two real libraries have the same MD5?
 8. Is leaving out or doubling a sample ever audible, on a held piano note for instance?
 9. How large are real FLAC files, and lists of real libraries?
+10. Does Windows Firewall look at traffic that comes in through Tailscale?
