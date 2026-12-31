@@ -1,7 +1,7 @@
 /// The outside of the player: arguments and the terminal.
 namespace pulse
 
-const VERSION: str = "0.3.0"
+const VERSION: str = "0.4.0"
 const USAGE: str = "pulse $VERSION: plays FLAC files\n\nusage: pulse [FILE or FOLDER]...\n\nWithout any, it plays what is in your Music folder. Press ? inside for the keys.\n"
 /// The time between two pictures while something moves: about 30 a second.
 const FRAME_NS: u64 = 33_000_000
@@ -29,7 +29,7 @@ fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, terminal.HostSys, st
         let n = u.present(picture)
         if !h.show(mut u, n) { break }
         // Asleep until a key when nothing moves.
-        let wake = if playing || !a.spectrum.at_rest() || a.waveform.busy() { h.now() + FRAME_NS } else { 0u64 }
+        let wake = if playing || !a.spectrum.at_rest() || a.waveform.busy() || a.fade.busy() { h.now() + FRAME_NS } else { 0u64 }
         h.sync_input_deadline(u.esc_due)
         let got = h.read(u.wait_deadline(wake), mut buf)
         if got < 0 { break }
@@ -75,9 +75,12 @@ pub fn main() -> u8 {
         let a = App.new(move library)
         start_update()
         a.remember_volume(volume_file(std.sys.Env.var("LOCALAPPDATA")))
+        let one = a.library.tracks.len() == 1
+        a.remember_session(session_file(std.sys.Env.var("LOCALAPPDATA")), !one)
         // A single file was asked for by name, so it plays at once.
-        if a.library.tracks.len() == 1 { a.play_selected() }
+        if one { a.play_selected() }
         let ok = run(mut a)
+        a.finish()
         a.close()
         if !ok { std.sys.Stdio.eprintln("pulse: not a terminal") }
         if ok { 0 } else { 1 }

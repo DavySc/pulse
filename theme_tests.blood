@@ -1,0 +1,67 @@
+namespace pulse
+
+/// How far apart in brightness, as the web's rules for readable text count it: 1 is the same, 21 the most.
+fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (brightness(a) + 0.05, brightness(b) + 0.05)
+    std.num.max(x, y) / std.num.min(x, y)
+}
+
+test "a cover's colours come through, and stay readable" {
+    let house = Theme {}
+    for hue in 0..36 {
+        let h = (hue * 10).to_f32()
+        let pixels: Vec<u32> = Vec.filled(4096, from_hsl(h, 0.8, 0.5))
+        let th = Theme.of(pixels)
+        let (got, _, chroma) = hue_of(th.accent)
+        let off = turn(got - h)
+        assert std.num.min(off, 360.0 - off) < 9.0
+        assert chroma > 0.3
+        assert contrast(th.text, th.ground) > contrast(house.text, house.ground) * 0.93
+        assert contrast(th.soft, th.ground) > contrast(house.soft, house.ground) * 0.93
+        assert contrast(th.accent, th.ground) > contrast(house.accent, house.ground) * 0.93
+        assert contrast(th.text, th.raised) > contrast(house.text, house.raised) * 0.93
+    }
+}
+
+test "any picture gives readable colours" (seed: u64) {
+    let x = seed | 1
+    let pixels: Vec<u32> = []
+    for _ in 0..256 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        pixels.push((x & 0xffffff).to_u32())
+    }
+    let th = Theme.of(pixels)
+    assert contrast(th.text, th.ground) > 12.0
+    assert contrast(th.accent, th.ground) > 3.5
+}
+
+test "a grey cover makes grey, and a small bright spot is the accent" {
+    let grey: Vec<u32> = Vec.filled(4096, 0x808080u32)
+    let (_, _, none) = hue_of(Theme.of(grey).accent)
+    assert none < 0.02
+    // Black with a little green.
+    let pixels: Vec<u32> = Vec.filled(4096, 0x050505u32)
+    for i in 0..120 { pixels[i] = 0x10e040 }
+    let th = Theme.of(pixels)
+    let (hue, _, chroma) = hue_of(th.accent)
+    assert hue > 110.0 && hue < 160.0 && chroma > 0.3
+    assert Theme.of([]) == Theme {}
+}
+
+test "a fade starts at one theme and ends at the other" {
+    let to = Theme.of(Vec.filled(64, 0x2060ffu32))
+    let f = Fade {}
+    f.start(to)
+    assert f.busy()
+    let was = f.now()
+    assert was == Theme {}
+    let n: u64 = 0
+    while f.busy() {
+        f.step()
+        n += 1
+    }
+    assert n > 5 && n < 40
+    assert f.now() == to
+}

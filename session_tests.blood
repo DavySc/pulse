@@ -1,0 +1,37 @@
+namespace pulse
+
+test "a session comes back as it was" {
+    let s = Session { gain: .Song, shuffled: true, repeat: .One, song: "C:/Music/A b/01 é.flac", second: 83, after: "C:/x.flac", queue: ["C:/q 1.flac", "C:/q 2.flac"] }
+    let text = s.show()
+    let t = read_session(text)
+    assert t.show() == text
+    assert t.song == s.song && t.second == 83 && t.queue.len() == 2
+    assert read_session("").show() == Session {}.show()
+    // Cut off, or not from pulse at all.
+    for n in 0..text.len() { let _ = read_session(text[0..text.floor_char_boundary(n)]) }
+    assert read_session("second x\nnonsense\n\nsong \nrepeat all") .repeat is .All
+}
+
+test "ReplayGain tags become factors" {
+    assert gain_factor("", "") == 0.0
+    assert gain_factor("loud", "") == 0.0
+    assert gain_factor("nan dB", "") == 0.0
+    assert gain_factor("900 dB", "") == 0.0
+    let half = gain_factor("-6.0206 dB", "0.98")
+    assert half > 0.4999 && half < 0.5001
+    let twice = gain_factor("+6.0206 dB", "")
+    assert twice > 1.999 && twice < 2.001
+    // Never so loud that the peak is cut off.
+    assert gain_factor("+6.02 dB", "0.8") == 1.0 / 0.8
+}
+
+test "louder samples stop at the limit" {
+    let b = std.bytes.Bytes.new()
+    for x in [1000i32, -1000, 2000000000, -2000000000] { b.push_u32_le(x.to_u32()) }
+    let v = b.into_vec()
+    amplify(mut v, 0, 16, 1.5)
+    assert std.bytes.load_i32_le(v, 0) == 1500
+    assert std.bytes.load_i32_le(v, 4) == -1500
+    assert std.bytes.load_i32_le(v, 8) == 2147483647
+    assert std.bytes.load_i32_le(v, 12) == -2147483648
+}

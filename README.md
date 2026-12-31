@@ -10,7 +10,8 @@ A FLAC player for the terminal, written in Blood. For 64-bit Windows 10 and 11: 
 
 It needs no administrator and nothing else installed. It goes to `%LOCALAPPDATA%\Programs\pulse`; run
 `uninstall.cmd` there to remove it. `pulse.exe` also works alone,
-from anywhere. The volume is remembered in `%LOCALAPPDATA%\pulse\volume.txt`, which uninstalling removes too.
+from anywhere. The volume is remembered in `%LOCALAPPDATA%\pulse\volume.txt` and the place in
+the music in `session.txt` beside it; uninstalling removes them too.
 
 An installed pulse updates itself: when it starts it looks for a newer release, at most once a day, and the new
 version is there the next time it starts. `%LOCALAPPDATA%\pulse\update.txt` says how the last look went. To stop
@@ -27,12 +28,22 @@ pulse ALBUM_FOLDER song.flac
 | n p | next, previous |
 | ← → or h l, H L | seek 5 seconds, 30 seconds |
 | - + m | volume, mute; remembered for the next time |
+| a, A | put the selected song in the queue, or its whole album |
+| tab | see the queue, and back; there x removes a song, and J and K move it down and up |
+| v | ReplayGain: level albums, songs, or off |
 | s, r | shuffle; repeat all, one, off |
 | / | find in titles, artists and albums; esc clears it |
 | c | go to the song that plays |
 | ? q | keys, quit |
 
 The mouse works too: click the bar to seek, click a song twice to play it.
+
+- The colours follow the cover of the song that plays.
+- The queue plays first, then the album or the shuffle goes on where it was.
+- pulse starts where it was, paused, with the same queue: press space to go on. A single song that was asked for by
+  name plays at once, and leaves that place alone.
+- ReplayGain needs tags in the files, which programs such as foobar2000 can add. Songs without them, and all songs
+  when it is off, are played exactly as they are in the file.
 
 ## Where the memory goes
 
@@ -56,6 +67,8 @@ tests and publishes it (`.github/workflows/build.yml`), and installed copies pic
 - `device.blood`: the sound card
 - `player.blood`: the queue, and songs that follow each other without a gap
 - `cover.blood`, `waveform.blood`: the picture, and the shape of the song in the seek bar
-- `settings.blood`: the volume, from one session to the next
+- `settings.blood`, `session.blood`: the volume and the place, from one session to the next
+- `loudness.blood`: ReplayGain
+- `theme.blood`: the colours, and how they follow the cover
 - `updates.blood`, `update.ps1`: newer versions
 - `spectrum.blood`, `app.blood`, `view.blood`, `main.blood`: the bars, the keys, the looks, the start

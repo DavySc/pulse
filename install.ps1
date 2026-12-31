@@ -56,7 +56,7 @@ try {
         foreach ($f in $files) { $p = Join-Path $Dir $f; if (Test-Path $p) { Remove-Item $p } }
         Remove-Old
         if ((Test-Path $Dir) -and -not (Get-ChildItem $Dir -Force)) { Remove-Item $Dir }
-        foreach ($f in 'volume.txt', 'update.txt') { $p = Join-Path $Settings $f; if (Test-Path $p) { Remove-Item $p } }
+        foreach ($f in 'volume.txt', 'session.txt', 'update.txt') { $p = Join-Path $Settings $f; if (Test-Path $p) { Remove-Item $p } }
         if ((Test-Path $Settings) -and -not (Get-ChildItem $Settings -Force)) { Remove-Item $Settings }
         Write-Host 'pulse is removed. Your music was not touched.'
         exit 0

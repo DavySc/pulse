@@ -1,7 +1,7 @@
 /// `pulse`: a FLAC player for the terminal.
 Package {
     name: "pulse"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "pulse.main"
     ffi: Ffi {
         symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory"]
