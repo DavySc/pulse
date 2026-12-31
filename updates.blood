@@ -1,0 +1,36 @@
+/// Keeps an installed pulse up to date: starts `update.ps1`, which does the work, and does not wait for it.
+namespace pulse
+
+/// What to start, or nothing for a pulse that is not installed or should stay as it is.
+fn update_command() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Env.var("PULSE_NO_UPDATE") ?? "").is_empty() { return .None }
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? return .None
+    let windows = std.sys.Env.var("SystemRoot") ?? return .None
+    let script = std.path.join(local.replace("\\", "/"), "Programs/pulse/update.ps1")
+    let _ = std.sys.Fs.stat(script) ?? return .None
+    let c = std.sys.command(std.path.join(windows.replace("\\", "/"), "System32/WindowsPowerShell/v1.0/powershell.exe"))
+    for a in ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"] { c.args.push(a.clone()) }
+    c.args.push(move script)
+    // Not the folder pulse was started from, which could then not be removed or renamed.
+    c.cwd = move windows
+    .Some(move c)
+}
+
+/// Music matters more than this, so a failure is passed over.
+fn start_update() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(c) = update_command() else { return }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    // Outside pulse's group it lives on when pulse ends. Not `detached`: that is without any console, where
+    // Windows PowerShell does nothing at all; like this it gets a hidden one of its own.
+    options.own_group = false
+    let child = try { Option.Some(std.sys.spawn_io(c, options)?) } catch { std.sys.IoError { .. } => .None }
+    if move child is .Some(p) {
+        if move p.detach() is .Err { error } {
+            let std.sys.IoDetachError { child, .. } = move error
+            child.abort()
+        }
+    }
+}
