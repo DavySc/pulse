@@ -1,6 +1,6 @@
 # Listening together: the design of a jam
 
-Fourth draft, 31 December 2026, against pulse 0.4.0. The player has none of this yet. **Measured** marks what a first
+Fifth draft, 31 December 2026, against pulse 0.4.0. The player has none of this yet. **Measured** marks what a first
 trial on Windows showed, with imitated sound cards (section 4.5). **Assumption** marks what was not measured or looked
 up; section 10 lists what to find out.
 
@@ -255,36 +255,68 @@ ready while paused stays silent.
 4. **The host sends the whole playing state, never the difference.** Whoever joins again needs nothing from before.
 
 After a lost connection it is safe to repeat `skip` and `set_playing`. For `add`, the guest looks in the new queue
-first. When a guest is back, the host closes its old connection and drops what it had not read from it.
+first. `ready` *must* be said again (rule 11). When a guest is back, the host closes its old connection and drops what it
+had not read from it.
 
 ### 3.7 Waiting for a song, and people who leave
 
 5. **"Ready" names the entry.** A late "ready" for the song that was just skipped must not count for the next one.
-6. **Waiting has an end.** After 8 seconds the song starts with those who have it. The others join in when they can.
-7. **When someone leaves, the host looks again at once** whether the song can start, also when no guest is left.
-8. **A song goes with its owner**, unless someone else who is there has it too. The song that is *on* is played to its
-   end, if the host has all of it. Those in the queue go, even if they were already sent.
-9. **What arrives after leaving is thrown away.** A piece can be on its way at the very moment of leaving.
+6. **Waiting has an end.** Then the song starts for those who have it, and the others join in when they can. When that
+   end comes is below.
+7. **If the host does not have the song by then, it is passed over.** It cannot send what it does not have, so the song
+   would start for nobody, or for its owner alone. The screen says so: "could not get this from Chris".
+8. **A song goes with its owner**, unless someone else who is there has it too. A song that has *started* is played to
+   its end, if the host has all of it. One that is still waited for goes, and so do those in the queue, even if they were
+   already sent.
+9. **What is not needed any more is thrown away when it arrives**: after leaving, and also when the song has gone from the
+   queue. Songs and messages travel on two connections with no order between them, so a song can come in after the
+   message that it was skipped.
+10. **Nobody waits for someone who is lost.** Whoever loses the connection keeps their place for 30 seconds, and their songs
+    stay in the queue, but the music does not wait for them.
+11. **Whoever comes back says `ready` again.** The first time may have been lost with the connection. Otherwise everybody
+    waits for something that was already said.
+12. **The host looks again at once** whether the song can start, each time somebody leaves *or gets lost*, also when no
+    guest is left.
+13. **Whoever the host has given up on has no say.** After the 30 seconds their messages are refused. They can join anew.
+
+**When does waiting end?** A plain clock of 8 seconds would, with rule 7, throw out a song that is merely slow to reach
+the host. So there are two clocks, and what they do differs:
+
+| The host | Waiting ends | Then |
+|---|---|---|
+| has enough to start | 8 seconds after it had enough | it starts, without those who are not ready |
+| does not have enough yet | when nothing of the song has come in for 8 seconds, or after 60 seconds in all | it is passed over |
+
+While bytes keep coming, everybody waits, and sees "from Chris, about 20 seconds". Anyone who has had enough can skip. If
+another member has the same song, the host asks them before it gives up. The lengths of time are an **assumption**, to be
+tuned.
 
 ### 3.8 What was checked
 
-Two small programs go through *every* order of events in a small version of these rules. Both were run on 31 December
-2026, and take about half a minute together.
+The rules are written down twice in a form that a program can search through, on the branch `claude/eager-pascal-qe1nsg`.
+Another session made both; its [README](https://github.com/DavySc/pulse/blob/e4fadc3/spec/README.md) has the details.
 
-| | [`shared-listening-model.py`](shared-listening-model.py) | [`shared-jam-model.py`](shared-jam-model.py) |
+| | [`spec/Jam.tla`](https://github.com/DavySc/pulse/blob/e4fadc3/spec/Jam.tla) | [`jam_rules.blood`](https://github.com/DavySc/pulse/blob/e4fadc3/jam_rules.blood) |
 |---|---|---|
-| About | rules 1 to 4 | rules 5 to 9 |
-| In it | host, two guests, three songs, two key presses and one lost connection at most for each guest | host, two guests, three songs with owners; guests skip, get stuck and leave |
-| With all rules | once all is quiet everybody has the host's state; nobody skips a song they were not looking at; a pause never starts the music | the music never hangs; no song starts too early, or after its owner left; whoever left has only their own songs |
-| Without one | rule 2: a skip meant for song 1 skips song 2. Rule 3: two pauses start the music. Rule 4: a guest that is back shows the old song | rule 5: a song starts before everybody has it. Rules 6, 7 and 8: the music hangs. Rule 9: a borrowed song stays behind |
+| Checks | the design | the code that is to decide in a jam; the player does not use it yet |
+| With | TLA+ and its checker TLC | Blood's `verify` package |
+| Reported there | nine situations hold; each of 11 rules left out goes wrong | the same nine hold; nine planted mistakes are found |
+| Confirmed here | five of the nine situations so far | not run by me. On Windows the build of that commit failed: 4 of its tests, that of the planted mistakes among them, ran into the limit of 30 seconds. No rule was found broken |
 
-The second program found a fault in my first version of rule 7: when the last guest left, the host kept waiting for
-an answer that nobody could give any more.
+They go through *every* order of events with a host, two guests and two or three songs. What they look for: nobody has a
+borrowed song outside the jam; no key press does what its sender did not mean; no song starts too early, or without
+the host having it; the music never waits for ever; in the end all see the same.
 
-They are searches I wrote for this, not TLA+ or Alloy, and no proof for more people or songs. They say **nothing**
-about clocks, sound, speed, songs that have partly arrived, `seek`, `play`, `back`, adding to and changing the queue,
-songs with two owners, joining, a connection that comes back within 30 seconds *while songs are being sent*, or a host
-that leaves. Each looks at its own rules; the two were not checked together.
+Rules 7, 9 (for songs that left the queue) and 11 came out of this work; the draft before it lacked them. Rules 10 and 13
+were choices that had to be made for it.
+
+[`shared-listening-model.py`](shared-listening-model.py) stays for one thing that is not in the other two: a guest that
+repeats a request after coming back, while the first one still arrives late.
+
+**What this says nothing about:** larger jams; time, clocks and sound; songs that have partly arrived; `seek`, `back`,
+`play`, `move` and `remove`; the invite code; members who send what they should not. In the models waiting ends only when
+nothing else can help. Whether the rules also hold when the clocks of section 3.7 end it at *any* moment is being
+checked.
 
 ### 3.9 Versions
 
@@ -465,7 +497,7 @@ pulse reads songs from files now, and this needs work in three places:
 ### 5.3 Sending ahead
 
 The listener asks for pieces with `want`, so it is never sent more than it can take. The order is: the song that
-plays, then the next, then the one after. At most two pieces of 64 KB are on their way to each guest. That keeps the
+plays, then the next. No others are sent. At most two pieces of 64 KB are on their way to each guest. That keeps the
 line free enough for messages, and it is the only thing that lets a skip stop a song (section 4.4). The host asks the
 owner in the same way, and passes pieces on as they come in.
 
@@ -475,7 +507,7 @@ owner in the same way, and passes pieces on as they come in.
   up with the first 5 seconds, says `ready`, and it starts half a second later. That is some 2 to 4 seconds with
   10 Mbit/s everywhere (**assumption**, computed and not measured). Meanwhile the screen says "getting it from Chris…".
 - **Someone is slow.** `ready` means: 5 seconds are here, *and* they come in faster than they are played. The host
-  waits 8 seconds at most, and shows for whom.
+  waits a limited time (section 3.7), and shows for whom.
 - **A song runs dry in the middle.** That listener hears silence, and joins in again at the right place once there are
   5 seconds. The others go on. If it happens to the host's own supply, everybody waits.
 - **A jump forward** past what has arrived waits in the same way. Finding a place in a part that is not there is left
@@ -485,7 +517,7 @@ If the measured speed cannot carry the music, pulse says so on joining, before a
 
 ### 5.4 Memory
 
-The song that plays and the next two, about 90 MB, with a limit of 256 MB. What has been played goes first. A mix of
+The song that plays and the next, about 60 MB, with a limit of 256 MB. What has been played goes first. A mix of
 an hour does not fit whole, and is kept in part. This breaks "a song is never loaded" in the README, in a jam only.
 
 ## 6. Leaving, and when things go wrong
@@ -518,8 +550,8 @@ more than "pulse does not keep it".
 
 | The song is | What happens |
 |---|---|
-| on, and the host has all of it | played to its end, then gone |
-| on, but not wholly here | everybody goes on to the next song |
+| started, and the host has all of it | played to its end, then gone |
+| still waited for, or not wholly here | everybody goes on to the next song |
 | in the queue | goes from the queue, also when already sent |
 | also owned by someone who is there | stays |
 
@@ -633,7 +665,7 @@ those it found in the folders or files it was started with, or fewer with `--sha
 3. **Only sound.** What is sent is made up of STREAMINFO and frames (section 5.2). When it opens the file, the owner's
    pulse checks that it still is the song from the list, with the same STREAMINFO. If not, the answer is `gone`. So a
    file that was put in its place later is not sent.
-4. **Only what is on or about to be.** A song is sent when it is the current one or one of the next two in the queue.
+4. **Only what is on or about to be.** A song is sent when it is the current one or the next in the queue.
    Nobody can fetch a library unseen: what is asked for is on everybody's screen.
 5. **Only members, only now, only reading.** Nothing is sent before the host's yes. The table is thrown away when the
    jam ends. No message can write, change, delete or start anything; asking to play something changes the queue only.
