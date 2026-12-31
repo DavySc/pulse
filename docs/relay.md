@@ -6,7 +6,7 @@ opened.
 
 ```
 pulse ── https, port 443 ──> web server ──> pulse-relay <── web server <── https ── pulse
-  └────────────────── encrypted from guest to host, unreadable for the server ──────────────────┘
+  └───────── encrypted from guest to host, unreadable for the server without the code ──────────┘
 ```
 
 ## What it needs
@@ -91,8 +91,12 @@ Start jams from your own computer, and only join from one that others manage.
 
 ## Who can see what
 
+**Do not send the code by work mail or in a work chat.** Whoever has the code *and* is in between can pose as the host
+and read along. A company that opens web traffic and finds the code in a work chat has both. The same goes for whoever
+runs the server, if they have the code. Tell it by phone, or in a private chat on another device.
+
 - **The server and whoever rents it out:** which addresses connect, when, and how much. Not who takes part, not a title
-  and not the music: that is encrypted from guest to host with the secret in the code.
+  and not the music, as long as they do not have the code: its secret is the key.
 - **A company that opens the encryption of web traffic on its own laptops:** the same as the server, and the password
   of the relay if a jam is *started* there. Programs on the laptop itself can see more. pulse uses the ordinary way
   out and does not get around a block. Ask whether it is allowed.
@@ -106,3 +110,6 @@ gives what a test vector of others says it should. **Nobody who does this for a 
 - A jam ends for a guest when the server or the connection goes. Those at home can start one with `--jam`.
 - There is no support for a web proxy with an address of its own yet, as some companies have.
 - At most 8 jams at once, and 50 GB a day: `PULSE_RELAY_DAILY_GB` in `/etc/pulse-relay.env` changes that, 0 is no limit.
+  50 GB a day can come to 1.5 TB a month: set it to what your server includes, and restart `pulse-relay`.
+- A stranger can keep all of its lines busy, and then no new jam can start. Nothing leaks by that. A limit for each
+  address in the web server helps.
