@@ -8,7 +8,25 @@ const CODE_LETTERS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 const SECRET_LEN: u64 = 10
 
 @derive(Eq, Show)
-pub struct Invite { addresses: Vec<u32>, secret: Vec<u8> }
+pub struct Invite {
+    addresses: Vec<u32> = []
+    secret: Vec<u8>
+    /// The name of the server that a jam goes over, instead of addresses at home.
+    server: str = ""
+}
+
+/// The first byte of a code that has the name of a server.
+const CODE_SERVER: u8 = 0xf0
+/// A code for the internet has a longer secret, for many more can try.
+const SERVER_SECRET_LEN: u64 = 16
+
+/// Whether this can be the name of a server: "jam.example.org".
+fn is_server_name(s: str) -> bool {
+    let d: [u8] = s
+    if d.len() < 4 || d.len() > 100 || !s.contains(".") || s.starts_with(".") || s.ends_with(".") || s.contains("..") { return false }
+    for b in d { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.') { return false } }
+    true
+}
 
 /// Whether this address is in a home network, a private one such as Tailscale, or this computer. A jam works
 /// nowhere else: nothing between homes is encrypted by pulse itself.
@@ -32,8 +50,15 @@ fn best_addresses(all: Vec<std.sys.Ipv4Addr>) -> Vec<u32> {
 
 /// "PULSE-7KQ2-…": the number of addresses, the addresses, the secret, and a byte that tells typing mistakes.
 pub fn Invite.show(v: Invite) -> str {
-    let d: Vec<u8> = [v.addresses.len().to_u8()]
-    for a in v.addresses { d.push_u32_be(a) }
+    let d: Vec<u8> = []
+    if v.server.is_empty() {
+        d.push(v.addresses.len().to_u8())
+        for a in v.addresses { d.push_u32_be(a) }
+    } else {
+        d.push(CODE_SERVER)
+        d.push(v.server.len().to_u8())
+        d.push_bytes(std.bytes.of_str(v.server))
+    }
     d.push_bytes(v.secret)
     d.push(crc8(d))
     let out = "PULSE"
@@ -61,7 +86,7 @@ pub fn Invite.show(v: Invite) -> str {
 pub fn read_invite(text: str) -> Option<Invite> {
     let line = std.text.ascii_lower_str(text.trim())
     let from: u64 = if line.starts_with("pulse") { 5 } else { 0 }
-    if line.len() > 100 { return .None }
+    if line.len() > 300 { return .None }
     let letters: [u8] = CODE_LETTERS
     let d: Vec<u8> = []
     let (bits, have) = (0u32, 0u32)
@@ -79,6 +104,14 @@ pub fn read_invite(text: str) -> Option<Invite> {
         }
     }
     if d.is_empty() { return .None }
+    if d[0] == CODE_SERVER {
+        if d.len() < 3 { return .None }
+        let end = 2 + d[1].to_u64()
+        if d.len() != end + SERVER_SECRET_LEN + 1 || crc8(d.view_of()[0..d.len() - 1]) != d[d.len() - 1] { return .None }
+        let server = std.text.from_utf8_lossy(d.view_of()[2..end])
+        if !is_server_name(server) { return .None }
+        return .Some(Invite { secret: d.slice(end, end + SERVER_SECRET_LEN), server: move server })
+    }
     let n = d[0].to_u64()
     let len = 1 + n * 4 + SECRET_LEN
     if n == 0 || n > 3 || d.len() != len + 1 || crc8(d.view_of()[0..len]) != d[len] { return .None }

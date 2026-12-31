@@ -1,0 +1,184 @@
+namespace pulse
+
+/// Someone at the other end of a line to the relay, who speaks WebSocket.
+struct Caller { id: u32, web: WebLine, raw_in: std.bytes.Bytes, raw_out: std.bytes.Bytes, out: std.bytes.Bytes, got: std.bytes.Bytes }
+
+fn call(mut r: Relay, says: str) -> Caller needs { std.sys.Random } {
+    let c = Caller { id: r.enter(1), web: WebLine.to("example.org", "/pulse"), raw_in: std.bytes.Bytes.new(), raw_out: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), got: std.bytes.Bytes.new() }
+    c.out.push_str(says)
+    c
+}
+
+/// Carries what there is, some rounds long.
+fn Relay.serve(mut r: Relay, mut all: Vec<Caller>, now: u64) {
+    for _ in 0..12 {
+        for i in 0..all.len() {
+            all[i].turn()
+            if r.at(all[i].id) is .Some(k) {
+                r.lines[k].raw_in.push_bytes(all[i].raw_out)
+                all[i].raw_out.clear()
+            }
+        }
+        r.step(now)
+        for i in 0..all.len() {
+            if r.at(all[i].id) is .Some(k) {
+                all[i].raw_in.push_bytes(r.lines[k].raw_out)
+                r.lines[k].raw_out.clear()
+                if r.lines[k].is_over() { let _ = r.lines.remove(k) ?? break }
+            }
+            all[i].turn()
+        }
+    }
+}
+
+fn Caller.turn(mut c: Caller) { c.web.go(mut c.raw_in, mut c.raw_out, mut c.out, mut c.got) }
+fn Caller.heard(mut c: Caller) -> str {
+    let s = std.text.from_utf8_lossy(c.got)
+    c.got.clear()
+    s
+}
+
+const PASSWORD: str = "correct-horse-battery"
+const ROOM: str = "0123456789abcdef0123456789abcdef"
+
+test "relay: a guest and a host are tied together, and only they" {
+    provide { std.sys.Random.Live } {
+        let r = Relay { password: PASSWORD }
+        let all = [call(mut r, "room 1 $ROOM $PASSWORD\n")].to_vec()
+        r.serve(mut all, 2)
+        assert all[0].heard() == "yes\n"
+        all.push(call(mut r, "enter 1 $ROOM\nhello from the guest"))
+        r.serve(mut all, 3)
+        let knock = all[0].heard()
+        assert knock == "knock ${all[1].id}\n"
+        assert all[1].heard() == ""
+        all.push(call(mut r, "take ${all[1].id} $PASSWORD\nhello from the host"))
+        r.serve(mut all, 4)
+        assert all[1].heard() == "yes\nhello from the host"
+        assert all[2].heard() == "yes\nhello from the guest"
+        assert all[0].heard() == ""
+        // It cannot be taken twice.
+        all.push(call(mut r, "take ${all[1].id} $PASSWORD\n"))
+        r.serve(mut all, 5)
+        assert all[3].heard() == "no gone\n"
+        // Much goes through, whole and in order.
+        for i in 0..300_000u64 { all[1].out.push_byte((i * 13 / 7).to_u8()) }
+        let want = all[1].out.clone()
+        for _ in 0..10 { r.serve(mut all, 6) }
+        assert std.bytes.eq(all[2].got, want)
+        // One goes, and the other is let go too.
+        let k = r.at(all[1].id) ?? 99
+        let _ = r.lines.remove(k)?
+        r.serve(mut all, 7)
+        assert r.at(all[2].id) is .None && r.at(all[0].id) is .Some(_)
+    }
+}
+
+test "relay: who does not know the password or the room gets nothing" {
+    provide { std.sys.Random.Live } {
+        let r = Relay { password: PASSWORD }
+        let all = [
+            call(mut r, "room 1 $ROOM wrong\n"), call(mut r, "enter 1 $ROOM\n"), call(mut r, "take 1 wrong\n"), call(mut r, "take 1 $PASSWORD\n"),
+            call(mut r, "room 2 $ROOM $PASSWORD\n"), call(mut r, "hello\n"), call(mut r, "room 1 short $PASSWORD\n"), call(mut r, "\n"),
+        ].to_vec()
+        r.serve(mut all, 2)
+        let said = [all[i].heard() for i in 0..all.len()]
+        assert said == ["no password\n", "no no_room\n", "no password\n", "no gone\n", "no version\n", "no sense\n", "no busy\n", "no sense\n"]
+        assert r.lines.is_empty()
+        // The right one still gets in after that, and a room is only for one.
+        all = [call(mut r, "room 1 $ROOM $PASSWORD\n"), call(mut r, "room 1 $ROOM $PASSWORD\n")].to_vec()
+        r.serve(mut all, 3)
+        assert all[0].heard() == "yes\n" && all[1].heard() == "no busy\n"
+    }
+}
+
+test "relay: a slow line makes the other wait, and does not fill the memory" {
+    provide { std.sys.Random.Live } {
+        let r = Relay { password: PASSWORD }
+        let all = [call(mut r, "room 1 $ROOM $PASSWORD\n"), call(mut r, "enter 1 $ROOM\n")].to_vec()
+        r.serve(mut all, 2)
+        all.push(call(mut r, "take ${all[1].id} $PASSWORD\n"))
+        r.serve(mut all, 3)
+        let _ = all[1].heard()
+        // The guest sends two megabytes, and the host takes nothing in, but does say something.
+        all[1].out.push_bytes(Vec.filled(2_000_000, 7u8))
+        all[2].out.push_str("wait")
+        let (a, b) = (r.at(all[1].id) ?? 9, r.at(all[2].id) ?? 9)
+        for _ in 0..60 {
+            all[1].turn()
+            all[2].turn()
+            r.lines[b].raw_in.push_bytes(all[2].raw_out)
+            all[2].raw_out.clear()
+            // As the network does: no more while the relay does not read.
+            if r.lines[a].raw_in.len() <= RELAY_FULL && r.lines[a].got.len() < RELAY_FULL {
+                let n = std.num.min<u64>(all[1].raw_out.len(), 65_536)
+                r.lines[a].raw_in.push_bytes(all[1].raw_out.view_range(0, n))
+                all[1].raw_out.consume(n)
+            }
+            r.step(4)
+            all[1].raw_in.push_bytes(r.lines[a].raw_out)
+            r.lines[a].raw_out.clear()
+        }
+        assert r.lines[a].raw_in.len() + r.lines[a].got.len() + r.lines[b].out.len() + r.lines[b].raw_out.len() < 4 * RELAY_FULL
+        assert all[1].raw_out.len() > 1_000_000
+        assert all[1].heard() == "wait"
+    }
+}
+
+test "relay: whoever says nothing is let go, and a day has a limit" {
+    provide { std.sys.Random.Live } {
+        let r = Relay { password: PASSWORD, most: 1000 }
+        let all = [call(mut r, ""), call(mut r, "room 1 $ROOM $PASSWORD\n"), call(mut r, "enter 1 $ROOM\n")].to_vec()
+        r.serve(mut all, 2)
+        r.serve(mut all, RELAY_PATIENCE + 10)
+        assert r.at(all[0].id) is .None && r.at(all[2].id) is .None && r.at(all[1].id) is .Some(_)
+        assert all[2].heard() == "no busy\n"
+        all.push(call(mut r, "enter 1 $ROOM\n"))
+        all[3].out.push_bytes(Vec.filled(1500, 1u8))
+        r.lines[r.lines.len() - 1].since = RELAY_PATIENCE + 10
+        r.serve(mut all, RELAY_PATIENCE + 11)
+        all.push(call(mut r, "take ${all[3].id} $PASSWORD\n"))
+        r.lines[r.lines.len() - 1].since = RELAY_PATIENCE + 10
+        r.serve(mut all, RELAY_PATIENCE + 12)
+        assert r.at(all[3].id) is .None && all[4].got.len() < 100
+    }
+}
+
+test "relay: a web line, from the example of the standard" {
+    assert answer_to("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let (in_, out, say, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let w = WebLine.from("/pulse")
+    in_.push_str("GET /pulse HTTP/1.1\r\nhost: x\r\nUPGRADE: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    // "Hello", masked, and in two parts with a ping in between.
+    in_.push_bytes(b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")
+    in_.push_bytes(b"\x02\x83\x00\x00\x00\x00Hel\x89\x81\x00\x00\x00\x00p\x80\x82\x00\x00\x00\x00lo")
+    w.go(mut in_, mut out, mut say, mut got)
+    assert std.bytes.eq(got, b"HelloHello")
+    assert contains(out, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert out.byte(out.len() - 1) == 'p'
+    // A page in a browser, another place, and no request at all.
+    for s in ["GET /pulse HTTP/1.1\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "\r\n\r\n"] {
+        let x = WebLine.from("/pulse")
+        in_.clear()
+        in_.push_str(s)
+        x.go(mut in_, mut out, mut say, mut got)
+        assert x.step is .Ended
+    }
+}
+
+test "relay: noise does no harm" (seed: u64) {
+    provide { std.sys.Random.Live } {
+        let r = Relay { password: PASSWORD }
+        let x = seed | 1
+        for round in 0u64..60 {
+            let id = r.enter(1)
+            let k = r.at(id) ?? 0
+            if round % 2 == 0 { r.lines[k].raw_in.push_str("GET /pulse HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n") }
+            for _ in 0..200 {
+                x = (x * 48_271 + 11) % 2_147_483_647
+                r.lines[k].raw_in.push_byte((x >> 8).to_u8())
+            }
+            for _ in 0..3 { r.step(2) }
+        }
+    }
+}

@@ -144,8 +144,10 @@ test "seal: Windows and Blood come to the same" {
             let nonce = std.sys.Random.bytes(12)?
             let (hash, mac, sealed, mine) = provide { WindowsCrypt } { (Crypt.hash(d), Crypt.hmac(key, d), Crypt.lock(key, nonce, d.view_of()[0..1], d), Crypt.pair()) }
             let (hash2, mac2, sealed2, theirs) = provide { BloodCrypt } { (Crypt.hash(d), Crypt.hmac(key, d), Crypt.lock(key, nonce, d.view_of()[0..1], d), Crypt.pair()) }
-            assert hash == hash2 && mac == mac2
-            assert sealed == sealed2 && sealed.len() == d.len() + 16
+            assert hash == hash2
+            assert mac == mac2
+            assert sealed.len() == d.len() + 16
+            assert sealed == sealed2
             assert mine.1.len() == 32
             let x = provide { WindowsCrypt } { Crypt.agree(mine.0, theirs.1) }
             let y = provide { BloodCrypt } { Crypt.agree(theirs.0, mine.1) }

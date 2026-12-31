@@ -335,11 +335,11 @@ test "jam: strangers get nowhere" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let r = three()?
         let nonce = "0123456789abcdef0123456789abcdef"
-        let hello = message("hello\nprotocol 1\nnonce $nonce\nname Eve")
+        let hello = message("hello\nprotocol 2\nnonce $nonce\nname Eve")
         let lies = [
             message("ping\nsent 1"), message("want\nsong 0123456789abcdef\nupto 1000"), message("add\nsong 0123456789abcdef"),
-            message("ticket\nticket $nonce"), message("ticket\nticket "), message("ticket"), message("hello\nprotocol 2\nnonce $nonce\nname Eve"),
-            message("hello\nprotocol 1\nnonce short\nname Eve"), message("hello\nprotocol 1\nnonce $nonce\nname "),
+            message("ticket\nticket $nonce"), message("ticket\nticket "), message("ticket"), message("hello\nprotocol 1\nnonce $nonce\nname Eve"),
+            message("hello\nprotocol 2\nnonce short\nname Eve"), message("hello\nprotocol 2\nnonce $nonce\nname "),
             b"\xff\xff\xff\xff".to_vec(), b"\x00\x00\x00\x00".to_vec(), b"\x04\x00\x00\x00\xff\xfe\xfd\xfc".to_vec(), message("hello"), b"GET / HTTP/1.1\r\n\r\n".to_vec(),
         ]
         for lie in lies {
@@ -478,6 +478,11 @@ test "jam: an invite code survives being typed, and mistakes are seen" {
     }
     assert missed == 0
     for s in ["", "PULSE", "PULSE-", "hello there", "PULSE-0000"] { assert read_invite(s) is .None }
+    // Over a server.
+    let far = Invite { server: "jam.example.org", secret: b"0123456789abcdef".to_vec() }
+    assert read_invite(far.show()) == .Some(far.clone())
+    for name in ["localhost", "a b.org", "Jam.example.org", "x/../y.org", "evil.org\r\nHost: x", ".org", "a..b", "jam.example.org:80"] { assert !is_server_name(name) }
+    assert read_invite(Invite { server: "a b.org", secret: b"0123456789abcdef".to_vec() }.show()) is .None
     // Nowhere on the open internet.
     assert read_invite(Invite { addresses: [0x0808_0808], secret: secret() }.show()) is .None
     assert is_private(0xac10_0001) && !is_private(0xac20_0001) && !is_private(0x6480_0001)

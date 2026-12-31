@@ -1,41 +1,158 @@
 /// The connections of a jam. They never wait, so that the loop that keeps the music going can look after them too.
+///
+/// At home a line goes straight from guest to host. Over a server it is an ordinary encrypted web connection to that
+/// server, with the relay behind it (`relay.blood`). Either way there is encryption from guest to host inside, which
+/// nobody in between can open (`jam_seal.blood`).
 namespace pulse
 
-linear struct Plug { id: u32, fd: std.os.Fd, ended: bool = false }
+/// The most that waits to go out before a line stops taking more: what is handed over cannot be called back.
+const LINE_FULL: u64 = 65_536
+const WEB_PING_NS: f64 = 20_000_000_000.0
+const RELAY_PATH: str = "/pulse"
 
-pub linear struct Ports {
-    /// Where the host lets people in.
-    door: Option<std.os.Fd> = .None
-    plugs: Vec<Plug> = []
-    next: u32 = 1
+/// What a line has around it when it goes over a server.
+linear struct Detour {
+    tls: Option<Tls>
+    web: WebLine
+    web_in: std.bytes.Bytes
+    web_out: std.bytes.Bytes
+    line_in: std.bytes.Bytes
+    line_out: std.bytes.Bytes
+    /// Whether the relay has said yes, and what it said otherwise.
+    through: bool = false
+    no: str = ""
+    pinged: f64
 }
 
-pub fn Ports.close(move n: Ports) needs { std.sys.Net } {
-    let Ports { door, plugs, .. } = move n
-    if move door is .Some(d) { std.sys.Net.close_quiet(move d) }
-    for x in move plugs {
-        let Plug { fd, .. } = move x
-        std.sys.Net.close_quiet(move fd)
+linear struct Plug {
+    id: u32
+    fd: std.os.Fd
+    raw_in: std.bytes.Bytes
+    raw_out: std.bytes.Bytes
+    seal: Seal
+    detour: Option<Detour> = .None
+    ended: bool = false
+}
+
+/// The server a jam goes over, and what the host needs to use it.
+pub struct Server { name: str = "", password: str = "", room: str = "", address: u32 = 0 }
+
+pub linear struct Ports {
+    /// Where the host lets people in, at home.
+    door: Option<std.os.Fd> = .None
+    /// The host's line to the relay, over which it hears who knocks.
+    control: Option<Plug> = .None
+    server: Server = Server {}
+    secret: Vec<u8>
+    plugs: Vec<Plug> = []
+    next: u32 = 1
+    /// What went wrong, for the screen.
+    trouble: str = ""
+}
+
+fn Plug.close(move x: Plug) needs { std.sys.Net, Schannel, WaveOut } {
+    let Plug { fd, detour, .. } = move x
+    std.sys.Net.close_quiet(move fd)
+    if move detour is .Some(d) {
+        let Detour { tls, .. } = move d
+        if move tls is .Some(t) { t.close() }
     }
 }
 
-/// Opens the door of the host.
-pub fn open_door() -> Ports needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn Ports.close(move n: Ports) needs { std.sys.Net, Schannel, WaveOut } {
+    let Ports { door, control, plugs, .. } = move n
+    if move door is .Some(d) { std.sys.Net.close_quiet(move d) }
+    if move control is .Some(c) { c.close() }
+    for x in move plugs { x.close() }
+}
+
+/// Opens the door of the host, for a home network.
+pub fn open_door(secret: [u8]) -> Ports needs { std.sys.Net } fails { std.sys.IoError } {
     let d = std.sys.Net.listen(std.sys.SocketAddr.unspecified(JAM_PORT), std.sys.ListenOptions { backlog: 8 })?
     errdefer std.sys.Net.close_quiet(move d)
     std.sys.Net.set_nonblocking(d, true)?
-    Ports { door: .Some(move d) }
+    Ports { door: .Some(move d), secret: secret.to_vec() }
+}
+
+/// The room at the relay: worked out from the secret, so that the relay never sees that.
+fn room_of(secret: [u8]) -> str needs { Crypt } {
+    let d = Crypt.hmac(std.bytes.of_str("pulse jam 2 room"), secret)
+    if d.len() == 32 { hex(d.view_of()[0..16]) } else { "" }
+}
+
+fn plug(id: u32, move fd: std.os.Fd, seal: Seal) -> Plug { Plug { id, fd: move fd, raw_in: std.bytes.Bytes.new(), raw_out: std.bytes.Bytes.new(), seal: seal.clone() } }
+
+/// A connection to the relay that begins by saying `wish`.
+fn reach(s: Server, wish: str, id: u32, seal: Seal, patience: i64) -> Option<Plug> needs { std.sys.Net, std.sys.Random, Schannel, WaveOut } {
+    let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(s.address), RELAY_PORT)
+    let wait = std.os.Timespec { sec: patience / 1000, nsec: patience % 1000 * 1_000_000 }
+    let came = try { Option.Some(std.sys.Net.connect(to, .Some(wait))?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = move came else { return .None }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let x = plug(id, move fd, seal)
+    let made = server_tls(s.name)
+    if made is .None && RELAY_NEEDS_TLS {
+        if move made is .Some(t) { t.close() }
+        x.close()
+        return .None
+    }
+    let d = Detour { tls: move made, web: WebLine.to(s.name, RELAY_PATH), web_in: std.bytes.Bytes.new(), web_out: std.bytes.Bytes.new(),
+        line_in: std.bytes.Bytes.new(), line_out: std.bytes.Bytes.new(), pinged: now_ns() }
+    d.line_out.push_str(wish)
+    if std.mem.replace(mut x.detour, .Some(move d)) is .Some(old) {
+        let Detour { tls, .. } = move old
+        if move tls is .Some(t) { t.close() }
+    }
+    .Some(move x)
+}
+
+const RELAY_PORT: u16 = 443
+/// Nothing ever goes to a server without the encryption of the web.
+const RELAY_NEEDS_TLS: bool = true
+fn server_tls(name: str) -> Option<Tls> needs { Schannel, WaveOut } { Tls.to(name) }
+
+/// The address of a server, or 0.
+fn look_up(name: str) -> u32 needs { std.sys.Dns } {
+    let found = try { std.sys.Dns.resolve(name)? } catch { _ => return 0 }
+    for a in found { if (try { Option.Some(std.sys.Ipv4Addr.parse(a)?) } catch { _ => .None }) is .Some(ip) { return ip.bits() } }
+    0
+}
+
+/// Opens a room for the host at the relay.
+pub fn open_room(name: str, password: str, secret: [u8]) -> Option<Ports> needs { std.sys.Net, std.sys.Dns, std.sys.Random, Crypt, Schannel, WaveOut } {
+    let s = Server { name: name.clone(), password: password.clone(), room: room_of(secret), address: look_up(name) }
+    if s.address == 0 || s.room.is_empty() { return .None }
+    let made = reach(s, "room 1 ${s.room} $password\n", 0, Seal.new(false, secret), 5000)
+    let .Some(x) = move made else { return .None }
+    .Some(Ports { control: .Some(move x), server: move s, secret: secret.to_vec() })
 }
 
 /// Connects to the host: one line for messages and one for songs. Tries each address of the code.
-pub fn go_to(addresses: Vec<u32>, mut p: Party) -> Option<Ports> needs { std.sys.Net } {
-    for ip in addresses {
+pub fn go_to(v: Invite, mut p: Party) -> Option<Ports> needs { std.sys.Net, std.sys.Dns, std.sys.Random, Crypt, Schannel, WaveOut } {
+    if !v.server.is_empty() {
+        let s = Server { name: v.server.clone(), room: room_of(v.secret), address: look_up(v.server) }
+        if s.address == 0 || s.room.is_empty() { return .None }
+        let n = Ports { server: s.clone(), secret: v.secret.clone() }
+        for role in [Role.Talk, .Songs] {
+            let made = reach(s, "enter 1 ${s.room}\n", n.next, Seal.new(true, v.secret), 5000)
+            let .Some(x) = move made else {
+                n.close()
+                p.lines.clear()
+                return .None
+            }
+            n.plugs.push(move x)
+            p.lines.push(Line { id: n.next, wire: Wire.new(), role, since: 0.0 })
+            n.next += 1
+        }
+        return .Some(move n)
+    }
+    for ip in v.addresses {
         let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), JAM_PORT)
-        let n = Ports {}
+        let n = Ports { secret: v.secret.clone() }
         let ok = try {
             for role in [Role.Talk, .Songs] {
                 let fd = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
-                n.plugs.push(Plug { id: n.next, fd: move fd })
+                n.plugs.push(plug(n.next, move fd, Seal.new(true, v.secret)))
                 std.sys.Net.set_nonblocking(n.plugs[n.plugs.len() - 1].fd, true)?
                 p.lines.push(Line { id: n.next, wire: Wire.new(), role, since: 0.0 })
                 n.next += 1
@@ -49,58 +166,187 @@ pub fn go_to(addresses: Vec<u32>, mut p: Party) -> Option<Ports> needs { std.sys
     .None
 }
 
+/// Whether the relay has opened the room.
+pub fn Ports.is_open(n: Ports) -> bool { if n.control is .Some(c) { if c.detour is .Some(d) { d.through } else { false } } else { false } }
+
+/// Whether all that was said has gone out.
+pub fn Ports.is_quiet(n: Ports) -> bool {
+    for x in n.plugs { if !x.raw_out.is_empty() || (if x.detour is .Some(d) { !d.line_out.is_empty() || !d.web_out.is_empty() } else { false }) { return false } }
+    true
+}
+
 /// Lets people in and carries what there is to carry.
-pub fn Ports.pump(mut n: Ports, mut p: Party, now: f64) needs { std.sys.Net, std.os.Libc } {
-    if n.door is .Some(door) {
-        for _ in 0..4 {
-            let came = try { Option.Some(std.sys.Net.accept_nonblocking(door)?) } catch { std.sys.IoError { .. } => .None }
-            let .Some(fd) = move came else { break }
-            // Only from a network that is private, whatever the router lets through.
-            if n.plugs.len() >= 24 || !is_private(std.os.peer_addr(fd) ?? 0) {
-                std.sys.Net.close_quiet(move fd)
-                continue
-            }
-            n.plugs.push(Plug { id: n.next, fd: move fd })
-            p.lines.push(Line { id: n.next, wire: Wire.new(), since: now })
-            n.next += 1
-        }
-    }
+pub fn Ports.pump(mut n: Ports, mut p: Party, now: f64) needs { std.sys.Net, std.sys.Random, std.os.Libc, Crypt, Schannel, WaveOut } {
+    n.let_in(mut p, now)
+    n.hear_knocks(mut p, now)
     let i: u64 = 0
     while i < n.plugs.len() {
         let id = n.plugs[i].id
         let k = p.lines.find_index({ l => l.id == id })
-        let keep = if k is .Some(j) { n.plugs[i].carry(mut p.lines[j].wire) } else { false }
+        let keep = if k is .Some(j) { n.plugs[i].carry(mut p.lines[j].wire, now) } else {
+            // Nobody listens any more, but the last words still go out.
+            let nobody = Wire.new()
+            nobody.open = false
+            n.plugs[i].carry(mut nobody, now)
+        }
+        let no = if n.plugs[i].detour is .Some(d) { d.no.clone() } else { "" }
+        if !no.is_empty() && !p.hosting && !p.over { p.end(why_not(no)) }
         if keep { i += 1 } else {
-            let Plug { fd, .. } = n.plugs.remove(i) ?? return
+            let x = n.plugs.remove(i) ?? return
+            x.close()
+        }
+    }
+    if !n.trouble.is_empty() {
+        p.notice = n.trouble.clone()
+        n.trouble = ""
+    }
+}
+
+fn why_not(no: str) -> str {
+    if no == "no_room" { "there is no jam with this code any more" } else if no == "busy" { "the host does not answer" }
+    else if no == "full" { "the server has no room, or has passed on enough for today" } else if no == "version" { "the server has another version" }
+    else if no == "password" { "that is not the password of the server" } else if no == "web" { "there is no relay for pulse at that address" } else { "the server said no" }
+}
+
+fn Ports.let_in(mut n: Ports, mut p: Party, now: f64) needs { std.sys.Net, std.os.Libc, Crypt } {
+    for _ in 0..4 {
+        let came: Option<std.os.Fd> = if n.door is .Some(door) { try { Option.Some(std.sys.Net.accept_nonblocking(door)?) } catch { std.sys.IoError { .. } => .None } } else { .None }
+        let .Some(fd) = move came else { return }
+        // Only from a network that is private, whatever the router lets through.
+        if n.plugs.len() >= 24 || !is_private(std.os.peer_addr(fd) ?? 0) {
             std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        n.plugs.push(plug(n.next, move fd, Seal.new(false, n.secret)))
+        p.lines.push(Line { id: n.next, wire: Wire.new(), since: now })
+        n.next += 1
+    }
+}
+
+/// The relay says who knocks; for each a new line is made to meet them.
+fn Ports.hear_knocks(mut n: Ports, mut p: Party, now: f64) needs { std.sys.Net, std.sys.Random, Crypt, Schannel, WaveOut } {
+    let .Some(c) = std.mem.replace(mut n.control, .None) else { return }
+    let keep = c.carry_out(now)
+    let knocks: Vec<str> = []
+    let no = ""
+    if std.mem.replace(mut c.detour, .None) is .Some(d) {
+        while take_line(mut d.line_in) is .Some(w) { if w.len() == 2 && w[0] == "knock" { knocks.push(w[1].clone()) } }
+        no = d.no.clone()
+        if std.mem.replace(mut c.detour, .Some(move d)) is .Some(old) {
+            let Detour { tls, .. } = move old
+            if move tls is .Some(t) { t.close() }
+        }
+    }
+    if !keep {
+        c.close()
+        n.trouble = if no.is_empty() { "the server is gone: nobody else can join" } else { why_not(no) }
+    } else if std.mem.replace(mut n.control, .Some(move c)) is .Some(old) { old.close() }
+    for k in knocks {
+        if n.plugs.len() >= 24 || k.len() > 10 { continue }
+        // Shorter than what the sound card has in store.
+        let made = reach(n.server, "take $k ${n.server.password}\n", n.next, Seal.new(false, n.secret), 300)
+        if move made is .Some(x) {
+            n.plugs.push(move x)
+            p.lines.push(Line { id: n.next, wire: Wire.new(), since: now })
+            n.next += 1
         }
     }
 }
 
-/// False when the line is closed and all has been said.
-fn Plug.carry(mut x: Plug, mut w: Wire) -> bool needs { std.sys.Net } {
-    // What came before the end was looked at in the step in between.
-    if x.ended { w.break_off() }
-    while !w.tx.is_empty() {
-        let sent = try { std.sys.Net.send_from(x.fd, w.tx, 0)? } catch { e => {
-            if !(e.kind is .WouldBlock) {
-                w.break_off()
-                w.tx.clear()
-            }
-            0u64
-        } }
-        if sent == 0 { break }
-        w.tx.consume(sent)
-    }
-    if !w.open { return !w.tx.is_empty() }
+/// The network and what is around the line. False when it is over.
+fn Plug.carry_out(mut x: Plug, now: f64) -> bool needs { std.sys.Net, Schannel, WaveOut } {
+    if x.ended && x.raw_in.is_empty() { return false }
     for _ in 0..4 {
-        if w.rx.len() > 4 * TALK_MAX || x.ended { break }
-        let got = try { Option.Some(std.sys.Net.recv_upto(x.fd, mut w.rx, TALK_MAX)?) } catch { e => {
+        if x.raw_in.len() > 4 * TALK_MAX || x.ended { break }
+        let got = try { Option.Some(std.sys.Net.recv_upto(x.fd, mut x.raw_in, TALK_MAX)?) } catch { e => {
             if !(e.kind is .WouldBlock) { x.ended = true }
             .None
         } }
         let .Some(n) = got else { break }
         if n == 0 { x.ended = true }
     }
-    true
+    let good = true
+    if std.mem.replace(mut x.detour, .None) is .Some(d) {
+        good = d.go(mut x.raw_in, mut x.raw_out, now)
+        if std.mem.replace(mut x.detour, .Some(move d)) is .Some(old) {
+            let Detour { tls, .. } = move old
+            if move tls is .Some(t) { t.close() }
+        }
+    }
+    while !x.raw_out.is_empty() {
+        let sent = try { std.sys.Net.send_from(x.fd, x.raw_out, 0)? } catch { e => {
+            if !(e.kind is .WouldBlock) {
+                x.ended = true
+                x.raw_out.clear()
+                x.raw_in.clear()
+            }
+            0u64
+        } }
+        if sent == 0 { break }
+        x.raw_out.consume(sent)
+    }
+    good
+}
+
+/// Through the encryption of the web and the web connection, both ways.
+fn Detour.go(mut d: Detour, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.Bytes, now: f64) -> bool needs { Schannel, WaveOut } {
+    let secured = true
+    if std.mem.replace(mut d.tls, .None) is .Some(t) {
+        t.go(mut raw_in, mut raw_out, mut d.web_out, mut d.web_in)
+        secured = !(t.step is .Ended)
+        if std.mem.replace(mut d.tls, .Some(move t)) is .Some(old) { old.close() }
+    } else {
+        d.web_in.push_bytes(raw_in)
+        raw_in.clear()
+        raw_out.push_bytes(d.web_out)
+        d.web_out.clear()
+    }
+    d.web.go(mut d.web_in, mut d.web_out, mut d.line_out, mut d.line_in)
+    if now - d.pinged > WEB_PING_NS {
+        d.pinged = now
+        d.web.ping(mut d.web_out)
+    }
+    if !d.through {
+        if take_line(mut d.line_in) is .Some(w) {
+            if w[0] == "yes" { d.through = true } else { d.no = if w.len() > 1 { w[1].clone() } else { "?" } }
+        } else if d.web.step is .Ended { d.no = "web" }
+    }
+    // Once more, so that what came in is answered at once.
+    if std.mem.replace(mut d.tls, .None) is .Some(t) {
+        t.go(mut raw_in, mut raw_out, mut d.web_out, mut d.web_in)
+        if std.mem.replace(mut d.tls, .Some(move t)) is .Some(old) { old.close() }
+    } else {
+        raw_out.push_bytes(d.web_out)
+        d.web_out.clear()
+    }
+    secured && !(d.web.step is .Ended) && d.no.is_empty()
+}
+
+/// Carries a line of the jam. False when it is closed and all has been said.
+fn Plug.carry(mut x: Plug, mut w: Wire, now: f64) -> bool needs { std.sys.Net, Crypt, Schannel, WaveOut } {
+    let there = x.carry_out(now)
+    // Not more is taken in hand than soon goes out, for a skip cannot call it back.
+    let waits = std.bytes.Bytes.new()
+    if std.mem.replace(mut x.detour, .None) is .Some(d) {
+        if d.through {
+            if x.raw_out.len() + d.line_out.len() + d.web_out.len() < LINE_FULL { x.seal.go(mut d.line_in, mut d.line_out, mut w.tx, mut w.rx) }
+            else { x.seal.go(mut d.line_in, mut d.line_out, mut waits, mut w.rx) }
+        }
+        if std.mem.replace(mut x.detour, .Some(move d)) is .Some(old) {
+            let Detour { tls, .. } = move old
+            if move tls is .Some(t) { t.close() }
+        }
+    } else if x.raw_out.len() < LINE_FULL { x.seal.go(mut x.raw_in, mut x.raw_out, mut w.tx, mut w.rx) }
+    else { x.seal.go(mut x.raw_in, mut x.raw_out, mut waits, mut w.rx) }
+    if !w.open { w.rx.clear() }
+    if !there || x.seal.step is .Broken {
+        // What came before the end is looked at first.
+        if !w.rx.is_empty() && w.open && there { return true }
+        w.break_off()
+        w.tx.clear()
+        return false
+    }
+    if w.open || !w.tx.is_empty() { return true }
+    // Closed, and the last words are on their way.
+    !(x.raw_out.is_empty() && (if x.detour is .Some(d) { d.line_out.is_empty() && d.web_out.is_empty() } else { true }))
 }

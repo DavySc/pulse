@@ -1,0 +1,23 @@
+/// The relay as a program: for a server, behind a web server. See `docs/relay.md`.
+namespace pulse.relay
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 1 && a[0] == "--version" {
+            std.sys.Stdio.write_out("pulse-relay ${pulse.VERSION}\n") ?? ()
+            return 0
+        }
+        // Not as an argument: those can be seen by everybody on the computer.
+        let password = (std.sys.Env.var("PULSE_RELAY_PASSWORD") ?? "").trim().clone()
+        let port = std.num.parse_u64(std.sys.Env.var("PULSE_RELAY_PORT") ?? "7858") ?? 0
+        let gigabytes = std.num.parse_u64(std.sys.Env.var("PULSE_RELAY_DAILY_GB") ?? "50") ?? 50
+        if password.len() < 16 || password.contains(" ") || port == 0 || port > 65_535 {
+            std.sys.Stdio.eprintln("pulse-relay: set PULSE_RELAY_PASSWORD to 16 characters or more, without spaces")
+            return 1
+        }
+        std.sys.Stdio.write_out("pulse-relay ${pulse.VERSION} on 127.0.0.1:$port, at most $gigabytes GB a day\n") ?? ()
+        std.sys.Stdio.eprintln("pulse-relay: ${pulse.run_relay(port.to_u16(), password, gigabytes * 1_000_000_000)}")
+        1
+    }
+}

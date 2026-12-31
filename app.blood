@@ -68,7 +68,7 @@ pub fn App.new(move library: Library, roots: Vec<str>) -> App {
     a
 }
 
-pub fn App.close(move a: App) needs { std.sys.Fs, std.sys.Net, std.os.Libc, WaveOut, FolderWatch } {
+pub fn App.close(move a: App) needs { std.sys.Fs, std.sys.Net, std.os.Libc, WaveOut, FolderWatch, std.sys.Random, Crypt, Schannel } {
     a.refresh.close()
     let App { player, waveform, jam, .. } = move a
     if move jam is .Some(j) { let _ = j.close() }
@@ -223,7 +223,7 @@ fn App.move_by(mut a: App, by: i64) {
     a.selected = to
 }
 
-fn App.play_selected(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+fn App.play_selected(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, Crypt, Schannel } {
     // Together one does not play over another, but puts a song in line.
     if a.jam is .Some(_) { return a.offer_selected(false) }
     let track = a.selected_track() ?? return
@@ -233,7 +233,7 @@ fn App.play_selected(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random
     } else { a.player.play(a.library, track) }
 }
 
-fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, Crypt, Schannel } {
     if a.jam is .Some(_) { return a.jam_say("no jumping in a jam yet") }
     let .Some((track, sample)) = a.player.now() else { return }
     let now = (sample / a.library.tracks[track].rate.to_u64()).to_i64()
@@ -241,7 +241,7 @@ fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, std.sys.Net, std.sy
 }
 
 /// Keeps the music going, and the selection on the song that plays if it was on the one before.
-pub fn App.tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, FolderWatch } {
+pub fn App.tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, FolderWatch, Crypt, Schannel } {
     let clock = std.perf.now_ns()
     a.refresh.ask(clock)
     if a.jam is .Some(_) { a.look_around_in_jam(clock) } else { a.look_around(clock) }
@@ -315,7 +315,7 @@ fn App.take_library(mut a: App, move next: Library, now: u64) {
     a.top = a.selected.saturating_sub(below)
 }
 
-pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, Crypt, Schannel } {
     if ctrl {
         if code == 'c' { a.quit = true }
         return
@@ -368,7 +368,7 @@ fn App.remove_queued(mut a: App) {
     a.list_queue(a.selected)
 }
 
-fn App.command(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+fn App.command(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, Crypt, Schannel } {
     if a.jam_command(code) { return }
     match code {
         'q' => a.quit = true,
@@ -411,7 +411,7 @@ fn App.command(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Net, std.sys.R
     }
 }
 
-pub fn App.mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+pub fn App.mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, Crypt, Schannel } {
     if kind == terminal.MOUSE_SCROLL_UP { return a.move_by(-3) }
     if kind == terminal.MOUSE_SCROLL_DOWN { return a.move_by(3) }
     if kind != terminal.MOUSE_PRESS || button != 0 { return }

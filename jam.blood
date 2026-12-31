@@ -6,7 +6,7 @@
 /// in memory. No path comes in or goes out. Songs of others are only in memory, and gone when the jam is over.
 namespace pulse
 
-const JAM_PROTOCOL: u64 = 1
+const JAM_PROTOCOL: u64 = 2
 /// How long ahead a start is announced. The ring of the sound card must have room for it.
 const LEAD: f64 = 600_000_000.0
 /// How much of a song may be on its way to someone. A skip cannot call back what is.

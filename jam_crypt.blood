@@ -3,6 +3,8 @@ namespace pulse
 
 extern service Cng {
     fn hash(kind: u64, @ptr key: [u8], key_len: u32, @ptr d: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
+    /// The same without a key: then Windows wants no address for it at all.
+    fn plain_hash(kind: u64, no_key: u64, key_len: u32, @ptr d: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
     fn make_key(kind: u64, mut key: u64, room: u64, room_len: u32, @ptr secret: [u8], len: u32, flags: u32) -> i32 = "BCryptGenerateSymmetricKey"
     fn encrypt(key: u64, @ptr d: [u8], len: u32, how: u64, iv: u64, iv_len: u32, @ptr mut out: [u8], out_len: u32, mut made: u32, flags: u32) -> i32 = "BCryptEncrypt"
     fn decrypt(key: u64, @ptr d: [u8], len: u32, how: u64, iv: u64, iv_len: u32, @ptr mut out: [u8], out_len: u32, mut made: u32, flags: u32) -> i32 = "BCryptDecrypt"
@@ -112,7 +114,7 @@ pub layer WindowsCrypt: Crypt needs { Cng, WaveOut } {
     }
     fn hash(d: [u8]) -> Vec<u8> {
         let out: Vec<u8> = Vec.filled(32, 0u8)
-        if Cng.hash(CNG_SHA256, [], 0, d, d.len().to_u32(), mut out, 32) == 0 { out } else { [] }
+        if Cng.plain_hash(CNG_SHA256, 0, 0, d, d.len().to_u32(), mut out, 32) == 0 { out } else { [] }
     }
     fn hmac(key: [u8], d: [u8]) -> Vec<u8> {
         let out: Vec<u8> = Vec.filled(32, 0u8)

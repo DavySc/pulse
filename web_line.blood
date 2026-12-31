@@ -1,0 +1,158 @@
+/// A WebSocket (RFC 6455): a line that begins as an ordinary request to a web server and then stays open. Both ends of
+/// it are here, for pulse and for the relay. Like the other layers it only turns bytes into bytes.
+namespace pulse
+
+/// The longest message, and the longest greeting, that is listened to.
+const WEB_MESSAGE_MAX: u64 = 65_536
+const WEB_HEAD_MAX: u64 = 8_192
+const WEB_MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+@derive(Copy, Eq, Show)
+pub enum WebStep { Start, Waiting, Open, Ended }
+
+pub struct WebLine {
+    /// Whether this is the end that asks: pulse, and not the relay.
+    asks: bool
+    host: str = ""
+    path: str = ""
+    step: WebStep = .Start
+    key: str = ""
+    /// For masks: they keep what is sent from looking like something else to old web proxies, and hide nothing.
+    turn: u64 = 0
+    /// What a web server answered instead, such as 404.
+    status: str = ""
+}
+
+pub fn WebLine.to(host: str, path: str) -> WebLine needs { std.sys.Random } {
+    let d = std.sys.Random.bytes(24) ?? Vec.filled(24, 1u8)
+    WebLine { asks: true, host: host.clone(), path: path.clone(), key: std.enc.base64_str(d.view_of()[0..16], .Standard), turn: std.bytes.load_u64_le(d, 16) | 1 }
+}
+
+pub fn WebLine.from(path: str) -> WebLine { WebLine { asks: false, path: path.clone() } }
+
+fn answer_to(key: str) -> str { std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("$key$WEB_MAGIC")), .Standard) }
+
+/// What a greeting says about a header, in lower case names; empty if nothing.
+fn header_of(lines: Vec<str>, name: str) -> str {
+    for line in lines {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..colon], name) { return line[colon + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// The greeting of the other side, once it is whole.
+fn take_head(mut raw_in: std.bytes.Bytes) -> Option<Vec<str>> {
+    let d = raw_in.view_of()
+    let i: u64 = 0
+    while i + 4 <= d.len() && i < WEB_HEAD_MAX {
+        i = std.bytes.find_byte(d, i, d.len(), 13)
+        if i + 4 <= d.len() && std.bytes.eq(d[i..i + 4], b"\r\n\r\n") {
+            let text = std.text.from_utf8_lossy(d[0..i])
+            raw_in.consume(i + 4)
+            return .Some(text.split("\r\n"))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Goes on: `raw_in` and `raw_out` are what goes over the line, `out` is to be said and `got` was said.
+pub fn WebLine.go(mut w: WebLine, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.Bytes, mut out: std.bytes.Bytes, mut got: std.bytes.Bytes) {
+    if w.asks && w.step is .Start {
+        raw_out.push_str("GET ${w.path} HTTP/1.1\r\nHost: ${w.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${w.key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        w.step = .Waiting
+    }
+    if w.step is .Start | .Waiting {
+        let Option.Some(lines) = take_head(mut raw_in) else {
+            if raw_in.len() > WEB_HEAD_MAX { w.step = .Ended }
+            return
+        }
+        w.greeted(lines, mut raw_out)
+    }
+    while w.step is .Open && w.take_frame(mut raw_in, mut raw_out, mut got) {}
+    while w.step is .Open && !out.is_empty() {
+        let n = std.num.min(out.len(), 16_384)
+        w.send_frame(2, out.view_range(0, n), mut raw_out)
+        out.consume(n)
+    }
+}
+
+fn WebLine.greeted(mut w: WebLine, lines: Vec<str>, mut raw_out: std.bytes.Bytes) {
+    let first = lines[0].split(" ")
+    let upgrade = std.text.eq_ignore_ascii_case(header_of(lines, "upgrade"), "websocket")
+    if w.asks {
+        w.status = if first.len() > 1 { short(first[1]) } else { "nothing" }
+        w.step = if w.status == "101" && upgrade && header_of(lines, "sec-websocket-accept") == answer_to(w.key) { .Open } else { .Ended }
+        return
+    }
+    let key = header_of(lines, "sec-websocket-key")
+    // A browser says from which page it comes. This is not for pages.
+    let good = first.len() == 3 && first[0] == "GET" && first[1] == w.path && upgrade && key.len() == 24 && header_of(lines, "origin").is_empty()
+    if !good {
+        raw_out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        w.step = .Ended
+        return
+    }
+    raw_out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${answer_to(key)}\r\n\r\n")
+    w.step = .Open
+}
+
+/// A sign of life, to keep web servers in between from thinking that nobody is there.
+pub fn WebLine.ping(mut w: WebLine, mut raw_out: std.bytes.Bytes) { if w.step is .Open { w.send_frame(9, [], mut raw_out) } }
+
+fn WebLine.send_frame(mut w: WebLine, kind: u8, d: [u8], mut raw_out: std.bytes.Bytes) {
+    raw_out.push_byte(0x80 | kind)
+    let mask: u8 = if w.asks { 0x80 } else { 0 }
+    if d.len() < 126 { raw_out.push_byte(mask | d.len().to_u8()) } else {
+        raw_out.push_byte(mask | 126)
+        raw_out.push_byte((d.len() >> 8).to_u8())
+        raw_out.push_byte((d.len() & 255).to_u8())
+    }
+    if !w.asks { return raw_out.push_bytes(d) }
+    w.turn ^= w.turn << 13
+    w.turn ^= w.turn >> 7
+    w.turn ^= w.turn << 17
+    let m: Vec<u8> = []
+    m.push_u32_le((w.turn >> 16).to_u32())
+    raw_out.push_bytes(m)
+    let masked = d.to_vec()
+    for i in 0..masked.len() { masked[i] = masked[i] ^ m[i & 3] }
+    raw_out.push_bytes(masked)
+}
+
+/// Takes in one frame; false if there is not a whole one.
+fn WebLine.take_frame(mut w: WebLine, mut raw_in: std.bytes.Bytes, mut raw_out: std.bytes.Bytes, mut got: std.bytes.Bytes) -> bool {
+    if raw_in.len() < 2 { return false }
+    let (a, b) = (raw_in.byte(0), raw_in.byte(1))
+    let kind = a & 15
+    let masked = b >= 128
+    let n = (b & 127).to_u64()
+    let at: u64 = 2
+    if n == 126 {
+        if raw_in.len() < 4 { return false }
+        n = raw_in.byte(2).to_u64() << 8 | raw_in.byte(3).to_u64()
+        at = 4
+    } else if n == 127 {
+        if raw_in.len() < 10 { return false }
+        n = std.bytes.load_u64_be(raw_in, 2)
+        at = 10
+    }
+    // Whoever asks must mask, and who answers must not. Nothing may be said about extensions, for there are none.
+    if n > WEB_MESSAGE_MAX || (a & 0x70) != 0 || masked == w.asks || (kind >= 8 && (n > 125 || a < 128)) || !(kind <= 2 || (kind >= 8 && kind <= 10)) {
+        w.step = .Ended
+        return false
+    }
+    let start = at + (if masked { 4u64 } else { 0u64 })
+    if raw_in.len() < start + n { return false }
+    let d = raw_in.view_range(start, start + n).to_vec()
+    if masked { for i in 0..n { d[i] = d[i] ^ raw_in.byte(at + (i & 3)) } }
+    raw_in.consume(start + n)
+    if kind == 8 {
+        w.send_frame(8, [], mut raw_out)
+        w.step = .Ended
+        return false
+    }
+    if kind == 9 { w.send_frame(10, d, mut raw_out) } else if kind <= 2 { got.push_bytes(d) }
+    true
+}
