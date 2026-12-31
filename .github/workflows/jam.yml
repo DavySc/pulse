@@ -41,7 +41,7 @@ jobs:
           if ((Get-FileHash caddy.zip).Hash -ne '2631FBE1C4F6FB08783ED6DC6AC238D6655B4C923ABE2BCE1433DBD7FD079630') { throw 'not the Caddy that was meant' }
           Expand-Archive caddy.zip caddy
           Add-Content C:\Windows\System32\drivers\etc\hosts "`n127.0.0.1 jam.test.lan"
-          Set-Content Caddyfile "{`n skip_install_trust`n}`njam.test.lan {`n tls internal`n reverse_proxy /pulse 127.0.0.1:7858`n}"
+          Set-Content Caddyfile "{`n skip_install_trust`n auto_https disable_redirects`n}`njam.test.lan {`n tls internal`n reverse_proxy /pulse 127.0.0.1:7858`n}"
           "PULSE_RELAY_PASSWORD=correct-horse-battery-staple" >> $env:GITHUB_ENV
       - name: A jam over that server
         run: |
