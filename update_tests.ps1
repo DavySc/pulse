@@ -74,18 +74,21 @@ try {
     $b = New-Object byte[] 106
     [byte[]](0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0xc4, 0x42, 0xf0, 0, 6, 0xba, 0xa8) | ForEach-Object { $i = 0 } { $b[$i++] = $_ }
     [IO.File]::WriteAllBytes($music, $b)
-    $real = Get-Content $script -Raw
-    Set-Content $script "Start-Sleep 2; Set-Content '$mark' yes"
+    # The real script, but told to look here, where the same files now pass for a much newer version.
+    $next = 'pulse-99.0.0-windows-x64.zip'
+    Rename-Item $zip.FullName $next
+    Set-Content $sums "$($good.Substring(0, 64))  $next"
+    Copy-Item $script (Join-Path $root 'real.ps1')
+    Set-Content $script "Start-Sleep 3; & '$root\real.ps1' -Dir '$dir' -Source '$url' -Now; Set-Content '$mark' yes"
     $env:PULSE_NO_UPDATE = '1'
-    & $exe $music 2>&1 | Out-Null
-    Start-Sleep 5
+    cmd /c "`"$exe`" `"$music`" >nul 2>nul"
+    Start-Sleep 6
     Assert (-not (Test-Path $mark)) 'PULSE_NO_UPDATE stops it'
     $env:PULSE_NO_UPDATE = $null
-    & $exe $music 2>&1 | Out-Null
+    cmd /c "`"$exe`" `"$music`" >nul 2>nul"
     Assert (-not (Test-Path $mark)) 'pulse does not wait for the update'
-    for ($i = 0; $i -lt 100 -and -not (Test-Path $mark); $i++) { Start-Sleep -Milliseconds 200 }
-    Assert (Test-Path $mark) 'the update outlives pulse'
-    Set-Content $script $real
+    for ($i = 0; $i -lt 200 -and -not (Test-Path $mark); $i++) { Start-Sleep -Milliseconds 200 }
+    Assert ((Test-Path $mark) -and (Get-Content $note) -eq "Updated from $version to 99.0.0.") 'pulse updates itself after it has ended'
 
     Set-Content (Join-Path $settings 'volume.txt') '70'
     Assert ((Run (Join-Path $dir 'install.ps1') -Remove -Dir $dir -Menu $menu -EnvKey $key) -eq 0) 'it can be removed'
