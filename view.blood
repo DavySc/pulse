@@ -260,7 +260,8 @@ fn draw_foot(th: Theme, a: App, mut g: terminal.Grid, left: u64, right: u64, y: 
     if !(p.gain is .Album) { x = put_right(mut g, x.saturating_sub(2), y, if p.gain is .Song { "level songs" } else { "level off" }, ink(th.faint, th.ground)) }
     if !p.queue.is_empty() && !a.in_queue { x = put_right(mut g, x.saturating_sub(2), y, "${p.queue.len()} queued", ink(th.accent, th.ground)) }
     let room = x.saturating_sub(left + 2)
-    if !p.trouble.is_empty() && !a.typing { let _ = put(mut g, left, y, room, p.trouble, ink(TROUBLE, th.ground)) }
+    if !a.news.is_empty() && !a.typing && std.perf.now_ns() < a.news_until { let _ = put(mut g, left, y, room, a.news, ink(th.accent, th.ground)) }
+    else if !p.trouble.is_empty() && !a.typing { let _ = put(mut g, left, y, room, p.trouble, ink(TROUBLE, th.ground)) }
     else if a.typing || !a.needle.is_empty() {
         let end = put(mut g, left, y, room, "/${a.needle}", ink(th.text, th.ground))
         if a.typing { let _ = put(mut g, end, y, 1, "▏", ink(th.accent, th.ground)) }
