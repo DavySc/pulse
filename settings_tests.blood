@@ -1,0 +1,33 @@
+namespace pulse
+
+test "the volume and mute come back as they were saved" {
+    provide { std.sys.MemFs } {
+        let file = volume_file(.Some("C:\\Users\\me\\AppData\\Local"))
+        assert file == "C:/Users/me/AppData/Local/pulse/volume.txt"
+        assert load_volume(file) is .None
+        for v in [Volume { percent: 70, muted: false }, Volume { percent: 70, muted: true }, Volume { percent: 0, muted: false }, Volume { percent: 100, muted: false }] {
+            save_volume(file, v)
+            assert load_volume(file) == .Some(v)
+        }
+    }
+}
+
+test "a volume file that makes no sense is ignored" {
+    provide { std.sys.MemFs } {
+        for bad in ["", "loud", "101", "-5", " mute", "50 quiet", "99999999999999999999999"] {
+            std.sys.Fs.write_atomic("v.txt", bad)?
+            assert load_volume("v.txt") is .None
+        }
+        std.sys.Fs.write_atomic("v.txt", "0 mute\r\n")?
+        assert load_volume("v.txt") == .Some(Volume { percent: 0, muted: true })
+    }
+}
+
+test "without a place to keep it, nothing is saved" {
+    provide { std.sys.MemFs } {
+        assert volume_file(.None) == ""
+        assert volume_file(.Some("")) == ""
+        save_volume("", Volume { percent: 50, muted: false })
+        assert load_volume("") is .None
+    }
+}

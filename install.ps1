@@ -1,10 +1,11 @@
 # Installs pulse for this user, or removes it again. Needs no administrator.
-# The last three parameters are there to try it out without touching the real places.
+# The last four parameters are there to try it out without touching the real places.
 param(
     [switch]$Remove,
     [string]$Dir = "$env:LOCALAPPDATA\Programs\pulse",
     [string]$Menu = [Environment]::GetFolderPath('Programs'),
-    [string]$EnvKey = 'Environment'
+    [string]$EnvKey = 'Environment',
+    [string]$Settings = "$env:LOCALAPPDATA\pulse"
 )
 $ErrorActionPreference = 'Stop'
 $files = 'pulse.exe', 'install.ps1', 'uninstall.cmd'
@@ -29,6 +30,9 @@ try {
         if (Test-Path $link) { Remove-Item $link }
         foreach ($f in $files) { $p = Join-Path $Dir $f; if (Test-Path $p) { Remove-Item $p } }
         if ((Test-Path $Dir) -and -not (Get-ChildItem $Dir -Force)) { Remove-Item $Dir }
+        $volume = Join-Path $Settings 'volume.txt'
+        if (Test-Path $volume) { Remove-Item $volume }
+        if ((Test-Path $Settings) -and -not (Get-ChildItem $Settings -Force)) { Remove-Item $Settings }
         Write-Host 'pulse is removed. Your music was not touched.'
         exit 0
     }

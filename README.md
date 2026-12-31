@@ -10,7 +10,7 @@ A FLAC player for the terminal, written in Blood. For 64-bit Windows 10 and 11: 
 
 It needs no administrator and nothing else installed. It goes to `%LOCALAPPDATA%\Programs\pulse`; run
 `uninstall.cmd` there to remove it. To update, install the newer zip over it. `pulse.exe` also works alone,
-from anywhere.
+from anywhere. The volume is remembered in `%LOCALAPPDATA%\pulse\volume.txt`, which uninstalling removes too.
 
 ```sh
 pulse                          # your Music folder
@@ -22,7 +22,7 @@ pulse ALBUM_FOLDER song.flac
 | enter, space | play the selected song, pause |
 | n p | next, previous |
 | ← → or h l, H L | seek 5 seconds, 30 seconds |
-| - + m | volume, mute |
+| - + m | volume, mute; remembered for the next time |
 | s, r | shuffle; repeat all, one, off |
 | / | find in titles, artists and albums; esc clears it |
 | c | go to the song that plays |
@@ -49,4 +49,5 @@ zip, with a program that also starts on older ones.
 - `device.blood`: the sound card
 - `player.blood`: the queue, and songs that follow each other without a gap
 - `cover.blood`, `waveform.blood`: the picture, and the shape of the song in the seek bar
+- `settings.blood`: the volume, from one session to the next
 - `spectrum.blood`, `app.blood`, `view.blood`, `main.blood`: the bars, the keys, the looks, the start

@@ -73,6 +73,7 @@ pub fn main() -> u8 {
         }
         library.sort()
         let a = App.new(move library)
+        a.remember_volume(volume_file(std.sys.Env.var("LOCALAPPDATA")))
         // A single file was asked for by name, so it plays at once.
         if a.library.tracks.len() == 1 { a.play_selected() }
         let ok = run(mut a)

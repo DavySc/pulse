@@ -1,0 +1,29 @@
+/// The volume, remembered from one session to the next in a line of text: "80", or "80 mute".
+namespace pulse
+
+@derive(Copy, Eq, Show)
+struct Volume { percent: u64, muted: bool }
+
+/// Where the volume is kept, or empty if there is no place for it.
+fn volume_file(app_data: Option<str>) -> str {
+    let .Some(dir) = app_data else { return "" }
+    if dir.is_empty() { "" } else { std.path.join(dir.replace("\\", "/"), "pulse/volume.txt") }
+}
+
+/// What was saved, if it is there and makes sense.
+fn load_volume(file: str) -> Option<Volume> needs { std.sys.Fs } {
+    if file.is_empty() { return .None }
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    let line = text.trim()
+    let muted = line.ends_with(" mute")
+    let digits = line[0..if muted { line.len() - 5 } else { line.len() }]
+    let percent = std.num.parse_u64(digits) ?? return .None
+    if percent > 100 { .None } else { .Some(Volume { percent, muted }) }
+}
+
+/// Saves the volume. Music matters more than this, so a failure is passed over.
+fn save_volume(file: str, v: Volume) needs { std.sys.Fs } {
+    if file.is_empty() { return }
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".") ?? return
+    std.sys.Fs.write_atomic(file, if v.muted { "${v.percent} mute\n" } else { "${v.percent}\n" }) ?? ()
+}
