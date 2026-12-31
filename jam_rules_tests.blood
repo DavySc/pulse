@@ -1,0 +1,438 @@
+/// Goes through every order of events in small jams, with the real decisions of `jam_rules.blood`. What is modelled
+/// here is only what is around them: messages on their way, songs on their way, connections and people.
+/// `spec/Jam.tla` says the same of the design; this says it of the code.
+namespace pulse
+
+@derive(Eq, Hash, Show)
+enum JamNote { Hello, Back, Bye, Ready { id: u32 }, Skip { id: u32 }, Want { playing: bool }, Add { song: u64 } }
+
+@derive(Eq, Hash, Show)
+enum JamWord { State { shown: Shown }, Refused }
+
+/// A guest and all that is on its way from and to them.
+@derive(Eq, Hash, Show)
+struct JamGuest {
+    seat: Seat
+    down: Vec<JamWord> = []
+    up: Vec<JamNote> = []
+    /// Songs on their way: on another connection than the messages, so in no order with them.
+    coming: Vec<u64> = []
+    going: Vec<u64> = []
+    /// The host has yet to deal with it that the connection broke.
+    cut: bool = false
+    stuck: bool = false
+    presses: u8 = 0
+    breaks: u8 = 0
+    may_join: bool = false
+}
+
+@derive(Eq, Hash, Show)
+struct JamWorld { host: Jam, guests: Vec<JamGuest>, over: bool = false, wrong: str = "" }
+
+/// Something a program does by itself (`g` is a guest), or something people do.
+@derive(Copy, Eq, Hash, Show)
+enum JamStep {
+    Ends, Waited, Handle { g: u8 }, Notice { g: u8 }, GiveUp { g: u8 }, Hear { g: u8 }, Report { g: u8 }, Out { g: u8 },
+    HostGets { g: u8 }, HostSends { g: u8 }, Gets { g: u8 }, Sends { g: u8 },
+    Join { g: u8 }, Skip { g: u8 }, Pause { g: u8 }, Add { g: u8, song: u64 }, Leave { g: u8 }, Break { g: u8 },
+    Return { g: u8 }, Stick { g: u8 }, End,
+}
+
+/// A mistake that is made on purpose, to see that it does not go unnoticed.
+@derive(Copy, Eq)
+enum JamSlip { None, SkipWhatIsOn, FlipThePause, TellNothingWhenBack, ReadyForWhatIsOn, ReadyOnlyOnce, NeverWaited, KeepAfterLeaving, KeepUnasked, LeaveUnnoticed }
+
+@derive(Eq)
+struct JamModel {
+    owners: Vec<u8>
+    queue: Vec<u64>
+    late: u8 = 0
+    press: u8 = 0
+    breaks: u8 = 0
+    leave: u8 = 0
+    stick: u8 = 0
+    end: bool = false
+    slip: JamSlip = .None
+}
+
+fn bit(g: u8) -> u8 { 2u8 << g }
+
+fn JamModel.own(m: JamModel, g: u8) -> Vec<u64> { [i for i in 0..m.owners.len() if (m.owners[i] & bit(g)) != 0] }
+
+/// Everybody whom the host can reach hears of it.
+fn JamModel.tell(m: JamModel, mut w: JamWorld, before: Shown, also: Option<u8>) {
+    for i in 0..w.guests.len() {
+        let g = i.to_u8()
+        if (w.host.here & bit(g)) == 0 || w.guests[i].cut || w.guests[i].seat.place is .Out { continue }
+        if w.host.shown != before || also == .Some(g) { w.guests[i].down.push(.State { shown: w.host.shown.clone() }) }
+    }
+}
+
+fn JamModel.host(m: JamModel, mut w: JamWorld, e: Event, also: Option<u8>) -> Answer {
+    let before = w.host.shown.clone()
+    let answer = w.host.on(e)
+    // A song that begins: is it really there, for the host and for everybody who is not stuck?
+    let now = w.host.shown.clone()
+    let begins = now.started && (!before.started || before.queue[0].id != now.queue[0].id)
+    if begins {
+        let song = now.queue[0].song
+        if !w.host.is_whole(song) { w.wrong = "a song starts that the host does not have" }
+        for i in 0..w.guests.len() {
+            let g = i.to_u8()
+            if e is .Waited || (w.host.here & bit(g)) == 0 || !(w.guests[i].seat.place is .In) { continue }
+            if !holds(m.own(g), song) && !w.guests[i].seat.borrowed.contains(song) { w.wrong = "a song starts before everybody has it" }
+        }
+    }
+    m.tell(mut w, before, also)
+    answer
+}
+
+fn JamModel.handle(m: JamModel, mut w: JamWorld, g: u8) {
+    let i = g.to_u64()
+    let who = bit(g)
+    let note = w.guests[i].up.remove(0) ?? return
+    let on = if w.host.shown.queue.is_empty() { 0u32 } else { w.host.shown.queue[0].id }
+    match note {
+        .Hello => { let _ = m.host(mut w, .Joined { who }, .Some(g)) },
+        .Back => {
+            w.guests[i].cut = false
+            let also: Option<u8> = if m.slip is .TellNothingWhenBack { .None } else { .Some(g) }
+            if m.host(mut w, .Back { who }, also) is .Refused { w.guests[i].down.push(.Refused) }
+        },
+        .Bye => if !(m.slip is .LeaveUnnoticed) { let _ = m.host(mut w, .Gone { who }, .None) },
+        .Ready { id } => { let _ = m.host(mut w, .Ready { who, id: if m.slip is .ReadyForWhatIsOn { on } else { id } }, .None) },
+        .Skip { id } => {
+            let answer = m.host(mut w, .Skip { who, id: if m.slip is .SkipWhatIsOn { on } else { id } }, .None)
+            if answer is .Done && id != on { w.wrong = "a skip hits a song its sender did not see" }
+        },
+        .Want { playing } => {
+            let want = if m.slip is .FlipThePause { !w.host.shown.playing } else { playing }
+            let answer = m.host(mut w, .Want { who, playing: want }, .None)
+            if answer is .Done && w.host.shown.playing != playing { w.wrong = "a request to pause starts the music, or the other way round" }
+        },
+        .Add { song } => { let _ = m.host(mut w, .Add { who, song }, .None) },
+    }
+}
+
+/// The first song that can be sent from here to there.
+fn JamModel.to_send(m: JamModel, w: JamWorld, g: u8, to_host: bool) -> Option<u64> {
+    let x = w.guests[g.to_u64()]
+    if w.over || x.stuck || x.cut || !(x.seat.place is .In) { return .None }
+    let own = m.own(g)
+    for song in 0..m.owners.len() {
+        if to_host {
+            if holds(own, song) && x.seat.shown.is_near(song) && !w.host.is_whole(song) && !x.going.contains(song) { return .Some(song) }
+        } else if x.seat.wants(own, song) && w.host.may_send(bit(g), song) && !x.coming.contains(song) { return .Some(song) }
+    }
+    .None
+}
+
+/// Whether it is time to give up waiting. Only when nothing else helps, so that nothing can hide behind it.
+fn JamModel.is_hopeless(m: JamModel, w: JamWorld) -> bool {
+    let q = w.host.shown
+    if w.over || q.queue.is_empty() || q.started || m.slip is .NeverWaited { return false }
+    let song = q.queue[0].song
+    let coming = w.host.is_whole(song)
+    for i in 0..w.guests.len() {
+        let b = bit(i.to_u8())
+        if (w.host.here & b) == 0 { continue }
+        if w.guests[i].stuck && (w.host.ready & b) == 0 { return true }
+        if !w.guests[i].stuck && (m.owners[song] & b) != 0 { coming = true }
+    }
+    !coming
+}
+
+fn JamModel.apply(m: JamModel, mut w: JamWorld, a: JamStep) -> bool {
+    match a {
+        .Ends => {
+            if w.over || !w.host.shown.started || !w.host.shown.playing { return false }
+            let _ = m.host(mut w, .Ended, .None)
+        },
+        .Waited => {
+            if !m.is_hopeless(w) { return false }
+            let _ = m.host(mut w, .Waited, .None)
+        },
+        .End => {
+            if !m.end || w.over { return false }
+            w.over = true
+            w.host = Jam {}
+            for x in mut w.guests {
+                x.down = []
+                x.up = []
+                x.going = []
+                if !(x.seat.place is .Out) { x.seat.lose() }
+            }
+        },
+        .Handle { g } => {
+            if w.over || w.guests[g.to_u64()].up.is_empty() { return false }
+            m.handle(mut w, g)
+        },
+        .Notice { g } => {
+            if w.over || !w.guests[g.to_u64()].cut || (w.host.here & bit(g)) == 0 { return false }
+            let _ = m.host(mut w, .Broke { who: bit(g) }, .None)
+        },
+        .GiveUp { g } => {
+            if w.over || (w.host.lost & bit(g)) == 0 { return false }
+            let _ = m.host(mut w, .Gone { who: bit(g) }, .None)
+        },
+        .HostGets { g } => {
+            if w.over || w.guests[g.to_u64()].going.is_empty() { return false }
+            let song = w.guests[g.to_u64()].going.remove(0) ?? return false
+            let _ = m.host(mut w, .Arrived { song }, .None)
+        },
+        .HostSends { g } => {
+            let song = m.to_send(w, g, false) ?? return false
+            w.guests[g.to_u64()].coming.push(song)
+        },
+        .Sends { g } => {
+            let song = m.to_send(w, g, true) ?? return false
+            w.guests[g.to_u64()].going.push(song)
+        },
+        _ => return m.guest(mut w, a),
+    }
+    true
+}
+
+fn JamModel.guest(m: JamModel, mut w: JamWorld, a: JamStep) -> bool {
+    let g = match a {
+        .Hear { g } | .Report { g } | .Out { g } | .Gets { g } | .Join { g } | .Skip { g } | .Pause { g } | .Add { g, .. }
+            | .Leave { g } | .Break { g } | .Return { g } | .Stick { g } => g,
+        _ => return false,
+    }
+    let own = m.own(g)
+    let over = w.over
+    let x = w.guests[g.to_u64()].clone()
+    let is_in = x.seat.place is .In
+    match a {
+        .Hear { .. } => {
+            if x.down.is_empty() || !(x.seat.place is .In | .Joining) { return false }
+            match x.down.remove(0) ?? return false {
+                .State { shown } => x.seat.hear(shown.clone()),
+                .Refused => {
+                    x.seat.leave()
+                    x.down = []
+                },
+            }
+        },
+        .Report { .. } => {
+            let id = x.seat.report(own) ?? return false
+            x.up.push(.Ready { id })
+        },
+        .Out { .. } => {
+            if !(x.seat.place is .Lost) { return false }
+            x.seat.leave()
+        },
+        .Gets { .. } => {
+            if x.coming.is_empty() { return false }
+            let song = x.coming.remove(0) ?? return false
+            let out = x.seat.place is .Out
+            if !x.seat.receive(song) && (if out { m.slip is .KeepAfterLeaving } else { m.slip is .KeepUnasked }) { x.seat.borrowed.push(song) }
+        },
+        .Join { .. } => {
+            if !x.may_join || over { return false }
+            x.may_join = false
+            x.seat.join()
+            x.up = [JamNote.Hello]
+        },
+        .Skip { .. } => {
+            if !is_in || x.presses == 0 || x.seat.shown.queue.is_empty() { return false }
+            x.presses -= 1
+            x.up.push(.Skip { id: x.seat.shown.queue[0].id })
+        },
+        .Pause { .. } => {
+            if !is_in || x.presses == 0 { return false }
+            x.presses -= 1
+            x.up.push(.Want { playing: !x.seat.shown.playing })
+        },
+        .Add { song, .. } => {
+            if !is_in || x.presses == 0 { return false }
+            x.presses -= 1
+            x.up.push(.Add { song })
+        },
+        .Leave { .. } => {
+            if !is_in || (m.leave & bit(g)) == 0 { return false }
+            x.seat.leave()
+            x.down = []
+            x.going = []
+            x.up.push(.Bye)
+        },
+        .Break { .. } => {
+            if !is_in || x.breaks == 0 || over { return false }
+            x.breaks -= 1
+            x.cut = true
+            x.seat.lose()
+            x.down = []
+            x.up = []
+            x.going = []
+        },
+        .Return { .. } => {
+            if !(x.seat.place is .Lost) || over { return false }
+            let told = x.seat.told
+            x.seat.come_back()
+            if m.slip is .ReadyOnlyOnce { x.seat.told = told }
+            x.up = [JamNote.Back]
+            x.coming = []
+        },
+        .Stick { .. } => {
+            if !is_in || x.stuck || (m.stick & bit(g)) == 0 { return false }
+            x.stuck = true
+        },
+        _ => return false,
+    }
+    w.guests[g.to_u64()] = move x
+    true
+}
+
+fn all_steps(songs: u64) -> Vec<JamStep> {
+    let out: Vec<JamStep> = [.Ends, .Waited, .End]
+    for g in 0u8..2 {
+        for a in [JamStep.Handle { g }, .Notice { g }, .GiveUp { g }, .Hear { g }, .Report { g }, .Out { g }, .HostGets { g }, .HostSends { g },
+            .Gets { g }, .Sends { g }, .Join { g }, .Skip { g }, .Pause { g }, .Leave { g }, .Break { g }, .Return { g }, .Stick { g }] { out.push(a) }
+        for song in 0..songs { out.push(.Add { g, song }) }
+    }
+    out
+}
+
+impl verify.Named<JamStep> for JamModel {
+    fn action_name(_m: Self, a: JamStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<JamWorld, JamStep> for JamModel {
+    fn init(m: Self, mut out: Vec<JamWorld>) {
+        let host = Jam { here: (bit(0) | bit(1)) & ~m.late }
+        for i in 0..m.owners.len() { host.songs.push(JamSong { name: i, owners: m.owners[i], whole: (m.owners[i] & JAM_HOST) != 0 }) }
+        for song in m.queue {
+            host.shown.queue.push(Entry { id: host.next, song })
+            host.next += 1
+        }
+        let w = JamWorld { host: move host, guests: [] }
+        for g in 0u8..2 {
+            let late = (m.late & bit(g)) != 0
+            let seat = if late { Seat {} } else { Seat { place: .In, shown: w.host.shown.clone() } }
+            w.guests.push(JamGuest {
+                seat: move seat
+                presses: if (m.press & bit(g)) != 0 { 1 } else { 0 }
+                breaks: if (m.breaks & bit(g)) != 0 { 1 } else { 0 }
+                may_join: late
+            })
+        }
+        out.push(move w)
+    }
+    fn actions(m: Self, s: JamWorld, mut out: Vec<JamStep>) {
+        for a in all_steps(m.owners.len()) {
+            let w = s.clone()
+            if m.apply(mut w, a) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: JamWorld, a: JamStep) -> Option<JamWorld> {
+        let w = s.clone()
+        if m.apply(mut w, a) { .Some(move w) } else { .None }
+    }
+    fn check(m: Self, s: JamWorld, mut broken: Vec<verify.FailureId>) {
+        if !s.wrong.is_empty() { broken.push(verify.FailureId.invariant("event", .Custom(s.wrong.clone()))) }
+        for x in s.guests {
+            if x.seat.place is .Out | .Joining && !x.seat.borrowed.is_empty() { broken.push(verify.FailureId.invariant("access", .Custom("a borrowed song stays behind"))) }
+            if x.seat.place is .In { for b in x.seat.borrowed { if !x.seat.shown.has(b) { broken.push(verify.FailureId.invariant("access", .Custom("a borrowed song is kept that is not in the queue"))) } } }
+        }
+        let j = s.host
+        for i in 0..j.shown.queue.len() {
+            if !j.is_owned(j.shown.queue[i].song) && !(i == 0 && j.shown.started) { broken.push(verify.FailureId.invariant("queue", .Custom("a song waits whose owners have left"))) }
+        }
+        if !j.shown.queue.is_empty() && !j.shown.started && j.is_whole(j.shown.queue[0].song) && (j.here & ~j.ready) == 0 {
+            broken.push(verify.FailureId.invariant("queue", .Custom("everybody who is here is ready, and still it waits")))
+        }
+        if j.shown.started && j.shown.queue.is_empty() { broken.push(verify.FailureId.invariant("queue", .Custom("nothing is playing"))) }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+enum JamGoal { Moving, Agreed, Closed }
+
+/// One law for each thing a program does by itself: if it can go on being done, it is done.
+@derive(Copy, Eq, Hash)
+struct JamLaw { n: u8 }
+
+impl verify.Temporal<JamWorld, JamStep, JamGoal, JamLaw> for JamModel {
+    fn law(_m: Self, a: JamStep) -> Option<JamLaw> {
+        let n: u8 = match a {
+            .Ends => 0, .Waited => 1, .Handle { g } => 2 + g, .Notice { g } => 4 + g, .GiveUp { g } => 6 + g, .Hear { g } => 8 + g,
+            .Report { g } => 10 + g, .Out { g } => 12 + g, .HostGets { g } => 14 + g, .HostSends { g } => 16 + g,
+            .Gets { g } => 18 + g, .Sends { g } => 20 + g,
+            _ => return .None,
+        }
+        .Some(JamLaw { n })
+    }
+    fn law_bit(_m: Self, law: JamLaw) -> u8 { law.n }
+    fn holds(_m: Self, p: JamGoal, s: JamWorld) -> bool {
+        match p {
+            .Moving => s.over || s.host.shown.queue.is_empty() || s.host.shown.started,
+            .Agreed => {
+                if s.over { return true }
+                for i in 0..s.guests.len() {
+                    let is_in = s.guests[i].seat.place is .In
+                    if is_in != ((s.host.here & bit(i.to_u8())) != 0) { return false }
+                    if is_in && s.guests[i].seat.shown != s.host.shown { return false }
+                }
+                true
+            },
+            .Closed => {
+                if !s.over { return true }
+                for x in s.guests { if !(x.seat.place is .Out) || !x.seat.borrowed.is_empty() { return false } }
+                true
+            },
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<JamGoal>>, mut fair: Vec<verify.Fairness<JamLaw>>) {
+        // The music never waits for ever; in the end all see the same; and after the end nothing is left.
+        props.push(.AlwaysEventually { pred: .Moving })
+        props.push(.EventuallyAlways { pred: .Agreed })
+        props.push(.EventuallyAlways { pred: .Closed })
+        for n in 0u8..22 { fair.push(.Weak { law: JamLaw { n } }) }
+    }
+}
+
+const JAM_A: u8 = 2
+const JAM_B: u8 = 4
+
+/// Everything: what must never be, and what must come in the end.
+fn judge(name: str, move m: JamModel) -> verify.Proof<JamStep> {
+    let spec = verify.spec<JamModel, JamWorld, JamStep>(move m)
+    let found = spec.try_explore(.{ name: name.clone() })
+    if !(found.verdict is .Proved { .. }) { return found.verdict.clone() }
+    spec.try_liveness(found.space.clone(), .{ name: name.clone() })
+}
+
+fn pressing() -> JamModel { JamModel { owners: [JAM_HOST, JAM_A], queue: [0, 1], press: JAM_A | JAM_B } }
+fn leaving() -> JamModel { JamModel { owners: [JAM_A, JAM_B, JAM_HOST], queue: [0, 1, 2], leave: JAM_A | JAM_B } }
+fn breaking() -> JamModel { JamModel { owners: [JAM_HOST, JAM_A], queue: [0, 1], breaks: JAM_A | JAM_B } }
+fn sticking() -> JamModel { JamModel { owners: [JAM_A, JAM_HOST], queue: [0, 1], stick: JAM_A | JAM_B, leave: JAM_A } }
+
+test "jam: two people press a key" { judge("pressing", pressing()).assert_proved() }
+test "jam: everybody may leave" { judge("leaving", leaving()).assert_proved() }
+test "jam: two have the same song" { judge("shared", JamModel { owners: [JAM_A | JAM_B, JAM_A], queue: [1, 0], leave: JAM_A | JAM_B, breaks: JAM_B }).assert_proved() }
+test "jam: connections break" { judge("breaking", breaking()).assert_proved() }
+test "jam: a key is pressed as the connection breaks" { judge("lost key", JamModel { owners: [JAM_HOST, JAM_A], queue: [0, 1], press: JAM_A, breaks: JAM_A }).assert_proved() }
+test "jam: another presses when one is lost" { judge("other key", JamModel { owners: [JAM_HOST, JAM_A], queue: [0, 1], press: JAM_B, breaks: JAM_A }).assert_proved() }
+test "jam: no song gets through to someone" { judge("sticking", sticking()).assert_proved() }
+test "jam: someone comes late" { judge("late", JamModel { owners: [JAM_HOST, JAM_B], queue: [0, 0], late: JAM_B, press: JAM_B, leave: JAM_B }).assert_proved() }
+test "jam: the host ends it" { judge("end", JamModel { owners: [JAM_A, JAM_HOST], queue: [0, 1], leave: JAM_A, breaks: JAM_B, end: true }).assert_proved() }
+
+/// A mistake around the rules must be found, and as the right thing.
+fn slip(what: str, slip: JamSlip, move m: JamModel, op: str) -> verify.BreakVerdict {
+    m.slip = slip
+    verify.breaks(what, judge(what, move m), op: .Some(op.clone()))
+}
+
+test "jam: mistakes in how the rules are used are found" {
+    verify.assert_all_break([
+        slip("a skip without a name", .SkipWhatIsOn, pressing(), "event"),
+        slip("a pause that flips", .FlipThePause, pressing(), "event"),
+        slip("ready without a name", .ReadyForWhatIsOn, pressing(), "event"),
+        slip("kept after leaving", .KeepAfterLeaving, leaving(), "access"),
+        slip("kept though not in the queue", .KeepUnasked, leaving(), "access"),
+        slip("never waited long enough", .NeverWaited, sticking(), "[]<>"),
+        slip("not told after coming back", .TellNothingWhenBack, breaking(), "[]<>"),
+        slip("ready said only once", .ReadyOnlyOnce, breaking(), "[]<>"),
+        slip("leaving is not noticed", .LeaveUnnoticed, leaving(), "[]<>"),
+    ])
+}

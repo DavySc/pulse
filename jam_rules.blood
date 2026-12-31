@@ -1,0 +1,216 @@
+/// The decisions in a jam, and nothing else: no network, no clock, no sound. The host's are in `Jam`, a guest's in
+/// `Seat`. The rules are explained in `docs/shared-listening.md` and stated in `spec/Jam.tla`; the tests go through
+/// every order of events with the very code that is here. The player does not use it yet.
+namespace pulse
+
+/// A set of members, one bit for each. The host is bit 0.
+const JAM_HOST: u8 = 1
+
+/// A song in the queue. It has a number of its own, since a song can be in there twice.
+@derive(Copy, Eq, Hash, Show)
+pub struct Entry { id: u32, song: u64 }
+
+/// All there is to know in order to play. The first in the queue is the song that is on.
+@derive(Eq, Hash, Show)
+pub struct Shown {
+    queue: Vec<Entry> = []
+    started: bool = false
+    /// What people want. It holds while a song is waited for, too.
+    playing: bool = true
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JamSong {
+    name: u64
+    /// Who has the file.
+    owners: u8
+    /// Whether the host has all of it.
+    whole: bool
+}
+
+@derive(Eq, Hash, Show)
+pub struct Jam {
+    shown: Shown = Shown {}
+    songs: Vec<JamSong> = []
+    /// The guests who are here, and those whose connection broke a moment ago.
+    here: u8 = 0
+    lost: u8 = 0
+    /// Who has said to have the song that is waited for.
+    ready: u8 = 0
+    next: u32 = 1
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Event {
+    Joined { who: u8 },
+    /// The connection broke; is there again; or it has taken too long, or they left.
+    Broke { who: u8 },
+    Back { who: u8 },
+    Gone { who: u8 },
+    /// `id` is the entry the sender was looking at.
+    Ready { who: u8, id: u32 },
+    Skip { who: u8, id: u32 },
+    Want { who: u8, playing: bool },
+    Add { who: u8, song: u64 },
+    /// The host has all of a song now.
+    Arrived { song: u64 },
+    Ended,
+    /// The song has been waited for long enough.
+    Waited,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Answer { Done, Late, NoSuchSong, Refused }
+
+fn Shown.has(s: Shown, song: u64) -> bool { s.queue.any({ e => e.song == song }) }
+
+/// Whether it is the song that is on or the next. No other is sent.
+fn Shown.is_near(s: Shown, song: u64) -> bool {
+    for i in 0..std.num.min<u64>(s.queue.len(), 2) { if s.queue[i].song == song { return true } }
+    false
+}
+
+fn Jam.song(j: Jam, name: u64) -> Option<JamSong> {
+    for s in j.songs { if s.name == name { return .Some(s) } }
+    .None
+}
+
+/// Whether someone who has the file is in the jam.
+fn Jam.is_owned(j: Jam, name: u64) -> bool {
+    if j.song(name) is .Some(s) { (s.owners & (JAM_HOST | j.here | j.lost)) != 0 } else { false }
+}
+
+fn Jam.is_whole(j: Jam, name: u64) -> bool { if j.song(name) is .Some(s) { s.whole } else { false } }
+
+/// Whether the host may send this song to this guest.
+pub fn Jam.may_send(j: Jam, who: u8, song: u64) -> bool { (j.here & who) != 0 && j.shown.is_near(song) && j.is_whole(song) }
+
+/// Takes in what happened. Everything the host decides is decided here, one event at a time.
+pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
+    let answer = Answer.Done
+    match e {
+        .Joined { who } => j.here |= who,
+        .Broke { who } => if (j.here & who) != 0 {
+            j.here &= ~who
+            j.lost |= who
+        },
+        .Back { who } => if ((j.here | j.lost) & who) != 0 {
+            j.lost &= ~who
+            j.here |= who
+        } else { answer = .Refused },
+        .Gone { who } => {
+            j.here &= ~who
+            j.lost &= ~who
+            j.ready &= ~who
+            j.drop_orphans()
+        },
+        .Ready { who, id } => if (j.here & who) == 0 { answer = .Refused } else if j.is_on(id) { j.ready |= who } else { answer = .Late },
+        .Skip { who, id } => if (j.here & who) == 0 { answer = .Refused } else if j.is_on(id) { j.pass() } else { answer = .Late },
+        .Want { who, playing } => if (j.here & who) == 0 { answer = .Refused } else { j.shown.playing = playing },
+        .Add { who, song } => if (j.here & who) == 0 { answer = .Refused } else if !j.is_owned(song) { answer = .NoSuchSong } else {
+            j.shown.queue.push(Entry { id: j.next, song })
+            j.next += 1
+        },
+        // What nobody waits for any more is not kept.
+        .Arrived { song } => if j.shown.has(song) { for s in mut j.songs { if s.name == song { s.whole = true } } },
+        .Ended => if j.shown.started { j.pass() },
+        .Waited => if !j.shown.queue.is_empty() && !j.shown.started {
+            // Without the song there is nothing to start.
+            if j.is_whole(j.shown.queue[0].song) { j.shown.started = true } else { j.pass() }
+        },
+    }
+    j.start_if_ready()
+    j.forget()
+    answer
+}
+
+/// Whether this entry is the one that is on, or that is waited for.
+fn Jam.is_on(j: Jam, id: u32) -> bool { !j.shown.queue.is_empty() && j.shown.queue[0].id == id }
+
+/// Goes on to the next song, which waits its turn.
+fn Jam.pass(mut j: Jam) {
+    let _ = j.shown.queue.remove(0) ?? return
+    j.shown.started = false
+    j.ready = 0
+}
+
+/// Those whose connection broke are not waited for.
+fn Jam.start_if_ready(mut j: Jam) {
+    if j.shown.queue.is_empty() || j.shown.started { return }
+    if (j.here & ~j.ready) == 0 && j.is_whole(j.shown.queue[0].song) { j.shown.started = true }
+}
+
+/// Takes the songs from the queue whose last owner has left. The one that is on may finish, if it is all here.
+fn Jam.drop_orphans(mut j: Jam) {
+    if j.shown.queue.is_empty() { return }
+    let first = j.shown.queue[0]
+    let keep: Vec<Entry> = [first]
+    for i in 1..j.shown.queue.len() { if j.is_owned(j.shown.queue[i].song) { keep.push(j.shown.queue[i]) } }
+    j.shown.queue = move keep
+    if !j.is_owned(first.song) && !(j.shown.started && j.is_whole(first.song)) { j.pass() }
+}
+
+/// Borrowed songs that are not in the queue are not kept.
+fn Jam.forget(mut j: Jam) {
+    for s in mut j.songs { if (s.owners & JAM_HOST) == 0 && !j.shown.has(s.name) { s.whole = false } }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage { Out, Joining, In, Lost }
+
+/// A guest's side.
+@derive(Eq, Hash, Show)
+pub struct Seat {
+    place: Stage = .Out
+    shown: Shown = Shown {}
+    /// The songs of others that are in memory.
+    borrowed: Vec<u64> = []
+    /// The entry that was last reported as ready.
+    told: u32 = 0
+}
+
+/// Takes over what the host says.
+pub fn Seat.hear(mut s: Seat, move shown: Shown) {
+    if s.place is .Out { return }
+    s.place = .In
+    s.shown = move shown
+    s.borrowed = [b for b in s.borrowed if s.shown.has(b)]
+}
+
+/// Whether to ask for this song.
+pub fn Seat.wants(s: Seat, own: [u64], song: u64) -> bool {
+    s.place is .In && s.shown.is_near(song) && !holds(own, song) && !s.borrowed.contains(song)
+}
+
+/// A song has come in. It can be too late: after leaving, or after it went from the queue. Says if it is kept.
+pub fn Seat.receive(mut s: Seat, song: u64) -> bool {
+    if !(s.place is .In | .Lost) || !s.shown.has(song) { return false }
+    if !s.borrowed.contains(song) { s.borrowed.push(song) }
+    true
+}
+
+/// The entry to report as ready, once for each.
+pub fn Seat.report(mut s: Seat, own: [u64]) -> Option<u32> {
+    if !(s.place is .In) || s.shown.queue.is_empty() { return .None }
+    let e = s.shown.queue[0]
+    if e.id == s.told || !(holds(own, e.song) || s.borrowed.contains(e.song)) { return .None }
+    s.told = e.id
+    .Some(e.id)
+}
+
+pub fn Seat.join(mut s: Seat) { s.place = .Joining }
+pub fn Seat.lose(mut s: Seat) { s.place = .Lost }
+
+/// The connection is there again. What was said before may never have been heard.
+pub fn Seat.come_back(mut s: Seat) {
+    s.place = .In
+    s.told = 0
+}
+
+/// Whatever the way out is, nothing of others stays.
+pub fn Seat.leave(mut s: Seat) { s = Seat {} }
+
+fn holds(songs: [u64], song: u64) -> bool {
+    for s in songs { if s == song { return true } }
+    false
+}
