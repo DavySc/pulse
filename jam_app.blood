@@ -72,6 +72,22 @@ fn App.jam_tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std
 
 fn Library.jam_name(l: Library, i: Option<u64>) -> u64 { if i is .Some(k) && k < l.tracks.len() { l.tracks[k].jam } else { 0 } }
 
+/// The same as `look_around`, for the own songs in a jam: the others see what comes and goes, too.
+fn App.look_around_in_jam(mut a: App, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
+    let .Some(j) = std.mem.replace(mut a.jam, .None) else { return }
+    let in_use: Vec<u64> = []
+    // The song that is on, and the next, which may be on its way to someone.
+    let q = j.party.shown().queue
+    for i in 0..std.num.min<u64>(q.len(), 2) { if j.party.own_track(q[i].song) is .Some(t) { in_use.push(t) } }
+    // Less at once: others wait for an answer.
+    let next = a.refresh.step(j.party.own, in_use, now, REFRESH_BUDGET_NS / 3)
+    if move next is .Some(l) {
+        let what = j.party.renew(move l, now_ns())
+        if !what.is_empty() { j.say(what) }
+    }
+    a.put_jam(move j)
+}
+
 /// Shows the songs of all who are here, with the same one selected as before.
 fn App.take_list(mut a: App, mut j: JamRoom) {
     let (selected, heard, before) = (a.library.jam_name(a.selected_track()), a.library.jam_name(a.heard), a.library.jam_name(a.selected_before))

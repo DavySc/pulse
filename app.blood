@@ -25,6 +25,10 @@ pub linear struct App {
     quit: bool = false
     /// When there is a jam: it plays, and not the player.
     jam: Option<JamRoom> = .None
+    refresh: Refresh
+    /// What the last look at the folders changed, and until when it is shown.
+    news: str = ""
+    news_until: u64 = 0
     /// The track heard at the last look, to see it change.
     heard: Option<u64> = .None
     /// Where the volume is remembered; empty if nowhere.
@@ -56,14 +60,16 @@ const SAVE_SECONDS: u64 = 5
 
 fn is_album(row: u32) -> bool { row >= ALBUM_ROW }
 
-pub fn App.new(move library: Library) -> App {
-    let a = App { library: move library, player: Player {}, spectrum: Spectrum.new() }
+/// `roots` are the folders to keep an eye on.
+pub fn App.new(move library: Library, roots: Vec<str>) -> App {
+    let a = App { library: move library, player: Player {}, spectrum: Spectrum.new(), refresh: Refresh.new(roots) }
     a.player.arrange(a.library.tracks.len(), 1)
     a.narrow()
     a
 }
 
-pub fn App.close(move a: App) needs { std.sys.Fs, std.sys.Net, std.os.Libc, WaveOut } {
+pub fn App.close(move a: App) needs { std.sys.Fs, std.sys.Net, std.os.Libc, WaveOut, FolderWatch } {
+    a.refresh.close()
     let App { player, waveform, jam, .. } = move a
     if move jam is .Some(j) { let _ = j.close() }
     player.close()
@@ -235,7 +241,10 @@ fn App.seek_by(mut a: App, seconds: i64) needs { std.sys.Fs, std.sys.Net, std.sy
 }
 
 /// Keeps the music going, and the selection on the song that plays if it was on the one before.
-pub fn App.tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {
+pub fn App.tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut, FolderWatch } {
+    let clock = std.perf.now_ns()
+    a.refresh.ask(clock)
+    if a.jam is .Some(_) { a.look_around_in_jam(clock) } else { a.look_around(clock) }
     if a.jam is .Some(_) { a.jam_tick() } else { a.player.pump(a.library) }
     let now: Option<u64> = if a.player.now() is .Some((track, _)) { .Some(track) } else { .None }
     if now != a.heard {
@@ -248,6 +257,7 @@ pub fn App.tick(mut a: App) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std
             a.fade.start(Theme.of(a.cover.pixels))
         } else { a.fade.start(Theme {}) }
         a.heard = now
+        a.refresh.song_ended(clock)
     }
     // The player takes songs from the front of the queue; stay on the same one.
     if a.in_queue && a.rows.len() != a.player.queue.len() {
@@ -262,6 +272,47 @@ pub fn App.animate(mut a: App) needs { std.sys.Fs, WaveOut } {
     // In a jam others wait for an answer, so less at once.
     a.waveform.step(if a.jam is .Some(_) { WAVE_BUDGET_NS / 3 } else { WAVE_BUDGET_NS })
     a.spectrum.update(a.player.device, a.player.state is .Playing, a.place.bars)
+}
+
+/// Goes on with a look through the folders, and takes over what has changed.
+fn App.look_around(mut a: App, now: u64) needs { std.sys.Fs } {
+    if now > a.news_until { a.news = "" }
+    let next = a.refresh.step(a.library, a.player.in_use(), now, REFRESH_BUDGET_NS)
+    if move next is .Some(l) { a.take_library(move l, now) }
+}
+
+/// "3 songs added, 1 gone", or nothing if only the tags of some are different.
+fn what_changed(moved: Vec<Option<u64>>, next: Library) -> str {
+    let gone: u64 = 0
+    for m in moved { if m is .None { gone += 1 } }
+    let come = next.tracks.len() + gone - moved.len()
+    if come > 0 && gone > 0 { "${songs(come)} added, $gone gone" } else if come > 0 { "${songs(come)} added" } else if gone > 0 { "${songs(gone)} gone" } else { "" }
+}
+
+/// Swaps the library for a newer one. What plays, the queue and the selection stay as they were.
+fn App.take_library(mut a: App, move next: Library, now: u64) {
+    let moved = moved_to(a.library, next)
+    a.news = what_changed(moved, next)
+    a.news_until = now + 6_000_000_000
+    let selected = a.selected_track()
+    let row = a.selected
+    let below = a.selected.saturating_sub(a.top)
+    a.player.relocate(moved, next.tracks.len(), now)
+    a.library = move next
+    if a.heard is .Some(t) { a.heard = moved[t] }
+    if a.selected_before is .Some(t) { a.selected_before = moved[t] }
+    // The places in the text have changed, so the cover cannot be compared any more.
+    a.cover.of = .None
+    a.saved.track = if a.saved.track is .Some(t) { moved[t] } else { .None }
+    if a.in_queue { return a.list_queue(row) }
+    a.rows.clear()
+    a.narrow()
+    if selected is .Some(t) && moved[t] is .Some(n) { a.select_track(n) } else {
+        // The selected one is gone: the one that took its place.
+        a.selected = std.num.min(row, a.rows.len().saturating_sub(1))
+        a.move_by(0)
+    }
+    a.top = a.selected.saturating_sub(below)
 }
 
 pub fn App.key(mut a: App, code: u32, ctrl: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, WaveOut } {

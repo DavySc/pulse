@@ -8,7 +8,8 @@ const FRAME_NS: u64 = 33_000_000
 /// The time between two looks at the others in a jam. It is what being in step hangs on.
 const JAM_NS: u64 = 4_000_000
 
-fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut } {
+fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut, FolderWatch } {
+    a.refresh.start(std.perf.now_ns())
     // A Windows console may hand the answers to a terminal's questions over as typed keys; ask nothing.
     let h = terminal.Host.open_options(terminal.HostOptions { mouse: true, probes: false, kitty: false })
     if !h.is_tty() {
@@ -35,9 +36,10 @@ fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys
             let n = u.present(picture)
             if !h.show(mut u, n) { break }
         }
-        // Asleep until a key when nothing moves.
-        let moves = a.player.state is .Playing || !a.spectrum.at_rest() || a.waveform.busy() || a.fade.busy()
-        let wake = if in_jam { h.now() + JAM_NS } else if moves { h.now() + FRAME_NS } else { 0u64 }
+        // Asleep until a key when nothing moves, but for a short look at whether the folders have changed.
+        let moves = a.player.state is .Playing || !a.spectrum.at_rest() || a.waveform.busy() || a.fade.busy() || a.refresh.busy()
+        let wake = if in_jam { h.now() + JAM_NS } else if moves { h.now() + FRAME_NS } 
+            else if a.refresh.roots.is_empty() && a.news.is_empty() { 0u64 } else { h.now() + ASK_NS }
         h.sync_input_deadline(u.esc_due)
         let got = h.read(u.wait_deadline(wake), mut buf)
         if got < 0 { break }
@@ -59,7 +61,7 @@ fn run(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut } {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, WaveOut, FolderWatch } {
         let paths = std.os.args()
         if paths.len() == 1 && (paths[0] == "--help" || paths[0] == "-h" || paths[0] == "--version") {
             std.sys.Stdio.write_out(if paths[0] == "--version" { "pulse $VERSION\n" } else { USAGE }) ?? ()
@@ -75,8 +77,12 @@ pub fn main() -> u8 {
             paths.push(std.path.join(home.replace("\\", "/"), "Music"))
         }
         let library = Library.new()
+        // The folders are kept an eye on; a file that is asked for by name is not.
+        let roots: Vec<str> = []
         for p in paths {
-            try { library.scan(p.replace("\\", "/"))? } catch { std.sys.IoError { .. } => {
+            let path = p.replace("\\", "/")
+            if (try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }) { roots.push(path.clone()) }
+            try { library.scan(path)? } catch { std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("pulse: cannot open $p")
                 return 1
             } }
@@ -94,7 +100,7 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        let a = App.new(move library)
+        let a = App.new(move library, roots)
         start_update()
         a.remember_volume(volume_file(std.sys.Env.var("LOCALAPPDATA")))
         let one = a.library.tracks.len() == 1 && !options.jam

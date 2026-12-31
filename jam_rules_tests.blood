@@ -30,7 +30,7 @@ struct JamGuest {
 }
 
 @derive(Eq, Hash, Show)
-struct JamWorld { host: Jam, guests: Vec<JamGuest>, over: bool = false, wrong: str = "", host_presses: u8 = 0 }
+struct JamWorld { host: Jam, guests: Vec<JamGuest>, over: bool = false, wrong: str = "", host_presses: u8 = 0, host_loses: bool = false, really: Vec<u64> = [] }
 
 /// Something a program does by itself (`g` is a guest), or something people do.
 @derive(Copy, Eq, Hash, Show)
@@ -38,7 +38,7 @@ enum JamStep {
     Ends, Waited, Handle { g: u8 }, Notice { g: u8 }, GiveUp { g: u8 }, Hear { g: u8 }, Report { g: u8 }, Out { g: u8 },
     HostGets { g: u8 }, HostSends { g: u8 }, Gets { g: u8 }, Sends { g: u8 },
     Join { g: u8 }, Skip { g: u8 }, Pause { g: u8 }, Add { g: u8, song: u64 }, Leave { g: u8 }, Break { g: u8 },
-    Return { g: u8 }, Stick { g: u8 }, Spoil { g: u8 }, Miss { g: u8 }, End, HostSkips, HostPauses,
+    Return { g: u8 }, Stick { g: u8 }, Spoil { g: u8 }, Miss { g: u8 }, End, HostSkips, HostPauses, HostLoses,
 }
 
 /// A mistake that is made on purpose, to see that it does not go unnoticed.
@@ -57,6 +57,7 @@ struct JamModel {
     spoil: u8 = 0
     end: bool = false
     host_press: bool = false
+    host_loses: bool = false
     slip: JamSlip = .None
     careful: bool = false
 }
@@ -82,13 +83,16 @@ fn JamModel.host(m: JamModel, mut w: JamWorld, e: Event, also: Option<u8>) -> An
     let begins = now.started && (!before.started || before.queue[0].id != now.queue[0].id)
     if begins {
         let song = now.queue[0].song
-        if !w.host.is_enough(song) { w.wrong = "a song starts that the host does not have" }
+        if !w.host.is_enough(song) || !w.really.contains(song) { w.wrong = "a song starts that the host does not have" }
         for i in 0..w.guests.len() {
             let g = i.to_u8()
             if e is .Waited || (w.host.here & bit(g)) == 0 || !(w.guests[i].seat.place is .In) { continue }
             if !holds(m.own(g), song) && !w.guests[i].seat.borrowed.contains(song) { w.wrong = "a song starts before everybody has it" }
         }
     }
+    // What is not in the queue is not kept, but for the own files.
+    let j = w.host.clone()
+    w.really.retain { s => j.shown.has(s) || j.is_owned_by(s, JAM_HOST) }
     m.tell(mut w, before, also)
     answer
 }
@@ -176,6 +180,15 @@ fn JamModel.apply(m: JamModel, mut w: JamWorld, a: JamStep) -> bool {
             let n = w.host.shown.queue.len()
             if !(m.host(mut w, .Skip { who: JAM_HOST, id: w.host.shown.queue[0].id }, .None) is .Done) || w.host.shown.queue.len() != n - 1 { w.wrong = "the host has no say" }
         },
+        // The last song of the queue is deleted at the host.
+        .HostLoses => {
+            let n = w.host.shown.queue.len()
+            if w.over || !w.host_loses || n == 0 || !w.host.is_owned_by(w.host.shown.queue[n - 1].song, JAM_HOST) { return false }
+            w.host_loses = false
+            let lost = w.host.shown.queue[n - 1].song
+            w.really.retain { s => s != lost }
+            let _ = m.host(mut w, .Missing { who: JAM_HOST, song: w.host.shown.queue[n - 1].song }, .None)
+        },
         .HostPauses => {
             if w.over || w.host_presses == 0 { return false }
             w.host_presses -= 1
@@ -215,6 +228,7 @@ fn JamModel.apply(m: JamModel, mut w: JamWorld, a: JamStep) -> bool {
                 let _ = w.guests[g.to_u64()].going.remove(0) ?? 0
                 let _ = m.host(mut w, .Arrived { song }, .None)
             } else {
+                if !w.really.contains(song) { w.really.push(song) }
                 let _ = m.host(mut w, .Enough { song }, .None)
                 // Not wanted any more, so the rest is not sent.
                 if !w.host.is_enough(song) { let _ = w.guests[g.to_u64()].going.remove(0) ?? 0 }
@@ -343,6 +357,7 @@ fn JamModel.is_idle(m: JamModel, w: JamWorld, a: JamStep) -> bool {
         .Waited => w.over || w.host.shown.started || w.host.shown.queue.is_empty(),
         .End => !m.end || w.over,
         .HostSkips | .HostPauses => w.host_presses == 0,
+        .HostLoses => !w.host_loses,
         .Handle { g } => w.guests[g.to_u64()].up.is_empty(),
         .Notice { g } => !w.guests[g.to_u64()].cut,
         .GiveUp { g } => (w.host.lost & bit(g)) == 0,
@@ -365,7 +380,7 @@ fn JamModel.is_idle(m: JamModel, w: JamWorld, a: JamStep) -> bool {
 }
 
 fn all_steps(songs: u64) -> Vec<JamStep> {
-    let out: Vec<JamStep> = [.Ends, .Waited, .End, .HostSkips, .HostPauses]
+    let out: Vec<JamStep> = [.Ends, .Waited, .End, .HostSkips, .HostPauses, .HostLoses]
     for g in 0u8..2 {
         for a in [JamStep.Handle { g }, .Notice { g }, .GiveUp { g }, .Hear { g }, .Report { g }, .Out { g }, .HostGets { g }, .HostSends { g },
             .Gets { g }, .Sends { g }, .Join { g }, .Skip { g }, .Pause { g }, .Leave { g }, .Break { g }, .Return { g }, .Stick { g }, .Spoil { g }, .Miss { g }] { out.push(a) }
@@ -386,7 +401,7 @@ impl verify.Model<JamWorld, JamStep> for JamModel {
             host.shown.queue.push(Entry { id: host.next, song })
             host.next += 1
         }
-        let w = JamWorld { host: move host, guests: [], host_presses: if m.host_press { 1 } else { 0 } }
+        let w = JamWorld { host: move host, guests: [], host_presses: if m.host_press { 1 } else { 0 }, host_loses: m.host_loses, really: [i for i in 0..m.owners.len() if (m.owners[i] & JAM_HOST) != 0] }
         for g in 0u8..2 {
             let late = (m.late & bit(g)) != 0
             let seat = if late { Seat {} } else { Seat { place: .In, shown: w.host.shown.clone() } }
@@ -505,6 +520,7 @@ test "jam: another presses when one is lost" { judge("other key", JamModel { own
 test "jam: no song gets through to someone" { judge("sticking", sticking()).assert_proved() }
 test "jam: someone comes late" { judge("late", JamModel { owners: [JAM_HOST, JAM_B], queue: [0, 0], late: JAM_B, press: JAM_B, leave: JAM_B }).assert_proved() }
 test "jam: a file turns out to be gone" { judge("spoiled", JamModel { owners: [JAM_A | JAM_B, JAM_A, JAM_HOST], queue: [0, 1, 2], spoil: JAM_A, leave: JAM_B }).assert_proved() }
+test "jam: the host deletes a file of its own" { judge("host loses", JamModel { owners: [JAM_HOST, JAM_HOST | JAM_A], queue: [0, 1], host_loses: true, breaks: JAM_A }).assert_proved() }
 test "jam: the host ends it" { judge("end", JamModel { owners: [JAM_A, JAM_HOST], queue: [0, 1], leave: JAM_A, breaks: JAM_B, end: true }).assert_proved() }
 
 /// A mistake around the rules must be found, and as the right thing.

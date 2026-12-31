@@ -4,7 +4,7 @@ Package {
     version: "0.4.0"
     entry: "pulse.main"
     ffi: Ffi {
-        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory"]
+        symbols: ["waveOut*", "VirtualAlloc", "VirtualFree", "RtlMoveMemory", "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "WaitForSingleObject"]
         windows: Link { libs: ["winmm", "libvcruntime"] }
     }
     deps: [

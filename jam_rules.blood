@@ -128,6 +128,11 @@ pub fn Jam.on(mut j: Jam, e: Event) -> Answer {
         },
         .Missing { who, song } => {
             for s in mut j.songs { if s.name == song { s.owners &= ~who } }
+            // The host's own file was all it had of it. Someone else may still send it.
+            if who == JAM_HOST {
+                j.mark(song, false, false)
+                if j.shown.started && j.shown.queue[0].song == song { j.pass() }
+            }
             j.drop_orphans()
         },
         .Ended => if j.shown.started { j.pass() },

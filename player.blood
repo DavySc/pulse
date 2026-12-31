@@ -259,6 +259,55 @@ pub fn Player.previous(mut p: Player, l: Library) needs { std.sys.Fs, WaveOut } 
     p.start(l, if begun || p.at == 0 { p.at } else { p.at - 1 }, true)
 }
 
+/// The tracks that are on or about to be, which must stay in the library.
+fn Player.in_use(p: Player) -> Vec<u64> {
+    let out = [s.track for s in p.segments]
+    if p.state is .Stopped { return out }
+    if p.queued is .Some(track) { out.push(track) }
+    if !p.order.is_empty() { out.push(p.order[p.at].to_u64()) }
+    out
+}
+
+/// Takes over a new library: `moved` says where each track is in it, and `count` how many there are. What plays goes
+/// on, and the order stays as it was; new tracks come in their place, or anywhere later when shuffled.
+fn Player.relocate(mut p: Player, moved: Vec<Option<u64>>, count: u64, seed: u64) {
+    let current = if p.order.is_empty() { Option<u64>.None } else { moved[p.order[p.at].to_u64()] }
+    let places = [moved[p.order[s.at].to_u64()] for s in p.segments]
+    let order: Vec<u32> = []
+    let there: Vec<bool> = Vec.filled(count, false)
+    if p.shuffled {
+        for t in p.order {
+            if moved[t.to_u64()] is .Some(n) {
+                order.push(n.to_u32())
+                there[n] = true
+            }
+        }
+    }
+    let at: u64 = 0
+    if current is .Some(c) { at = order.find_index({ t => t.to_u64() == c }) ?? 0 }
+    let x = seed | 1
+    for n in 0..count {
+        if there[n] { continue }
+        if !p.shuffled || order.is_empty() {
+            order.push(n.to_u32())
+            continue
+        }
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        order.insert(at + 1 + x % (order.len() - at), n.to_u32()) ?? ()
+    }
+    p.order = move order
+    p.at = if current is .Some(c) { p.order.find_index({ t => t.to_u64() == c }) ?? 0 } else { 0 }
+    for i in 0..p.segments.len() {
+        p.segments[i].track = moved[p.segments[i].track] ?? 0
+        p.segments[i].at = if places[i] is .Some(c) { p.order.find_index({ t => t.to_u64() == c }) ?? 0 } else { 0 }
+    }
+    if p.queued is .Some(track) { p.queued = moved[track] }
+    p.queue = [moved[t] ?? 0 for t in p.queue if moved[t] is .Some(_)]
+    p.queue_edits += 1
+}
+
 pub fn Player.toggle_pause(mut p: Player) needs { WaveOut } {
     if p.state is .Stopped { return }
     p.state = if p.state is .Playing { .Paused } else { .Playing }

@@ -34,6 +34,11 @@ jobs:
       - name: Install, update and remove
         shell: powershell
         run: .\update_tests.ps1
+      - run: pip install pywinpty==3.0.2 pyte==0.8.2 numpy soundfile
+      - name: Follow what changes in the folders
+        run: python refresh_check.py .\pulse.exe
+        env:
+          PYTHONIOENCODING: utf-8
       - uses: actions/upload-artifact@v4
         with:
           name: dist

@@ -269,6 +269,55 @@ test "jam: a file that was replaced is not sent, and the jam goes on" {
     }
 }
 
+/// Reads a folder again, as `refresh.blood` does when something happened in it.
+fn Room.reread(mut r: Room, who: u64, path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if who == 0 { r.host.renew(folder(path)?, r.now) } else { r.guests[who - 1].renew(folder(path)?, r.now) }
+}
+
+test "jam: songs that come and go in a folder do so for everybody" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let r = three()?
+        // Bram gets a new song, and Anna one that Bram has too.
+        write_song("home/bram/private/new.flac", 21, 20, ["TITLE=Fresh"], "")?
+        assert r.reread(1, "home/bram")? == "1 song added"
+        write_song("home/anna/private/same.flac", 2, 60, ["TITLE=Noon again"], "")?
+        assert r.reread(0, "home/anna")? == "1 song added"
+        r.run(0.5)
+        for name in ["Fresh", "Noon"] {
+            assert r.host.titled(name) != 0 && r.guests[0].titled(name) != 0 && r.guests[1].titled(name) != 0
+        }
+        assert r.host.titled("Noon again") == 0
+        assert r.host.infos[r.host.info(r.host.titled("Noon")) ?? 0].owners == 3
+        assert r.guests[1].infos.len() == 6 && r.guests[1].library().tracks.len() == 6
+        // The new one can be heard at once.
+        for title in ["Fresh", "Dawn", "Common", "Noon"] { r.guests[1].press(.Add { who: 0, song: r.guests[1].titled(title) }, r.now) }
+        r.run(2.0)
+        assert r.host.cue.song == r.host.titled("Fresh") && r.host.rules.shown.started
+        // Anna deletes three: one that nobody else has, one that Chris has, and one that Bram has.
+        for f in ["a", "both", "same"] { std.sys.Fs.remove("home/anna/private/$f.flac")? }
+        assert r.reread(0, "home/anna")? == "3 songs gone"
+        r.run(0.5)
+        assert r.host.titled("Dawn") == 0 && r.guests[0].titled("Dawn") == 0 && r.guests[1].titled("Dawn") == 0
+        assert r.host.rules.shown.queue.len() == 3
+        assert r.host.infos[r.host.info(r.host.titled("Common")) ?? 0].owners == 4
+        // It comes from Chris now, and plays.
+        r.host.press(.Skip { who: JAM_HOST, id: r.host.cue.entry }, r.now)
+        r.run(3.0)
+        assert r.host.cue.song == r.host.titled("Common") && r.host.loads.any({ l => l.from == 4 && l.bytes.len() == l.size })
+        // And Bram deletes what is still to come.
+        std.sys.Fs.remove("home/bram/private/b.flac")?
+        let _ = r.reread(1, "home/bram")?
+        r.run(0.5)
+        assert r.host.titled("Noon") == 0 && r.host.rules.shown.queue.len() == 1
+        // Another title, and the same sound: a new line in the list of all.
+        write_song("home/chris/private/c.flac", 4, 30, ["TITLE=Dusk, renamed", "ARTIST=C"], "")?
+        assert r.reread(2, "home/chris")? == ""
+        r.run(0.5)
+        assert r.host.titled("Dusk") == 0 && r.guests[0].titled("Dusk, renamed") != 0
+        assert r.host.people.len() == 3
+    }
+}
+
 /// A stranger's line to the host, who has let nobody in by hand.
 fn stranger(mut r: Room) -> u64 {
     r.host.lines.push(Line { id: 99, wire: Wire.new(), since: r.now })
@@ -341,6 +390,7 @@ test "jam: members can only ask for what is on, and by its name" {
         assert hangs_up(message("want\nsong 0123456789abcdef\nupto 99999999999999999999999"), false)?
         assert hangs_up(message("want\nsong 0123456789abcdef\nupto 9999999999999"), false)?
         assert hangs_up(message("share\nnonsense"), false)?
+        assert hangs_up(message("unshare\n../../x"), false)?
         assert hangs_up(b"\xff\xff\xff\x7f".to_vec(), false)?
         assert !hangs_up(message("sing\nloudly"), false)?
         // Pieces: longer than the song, or past its end.

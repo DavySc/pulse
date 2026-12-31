@@ -42,6 +42,8 @@ The mouse works too: click the bar to seek, click a song twice to play it.
 - The queue plays first, then the album or the shuffle goes on where it was.
 - pulse starts where it was, paused, with the same queue: press space to go on. A single song that was asked for by
   name plays at once, and leaves that place alone.
+- Songs that are added, changed or removed while pulse runs show up by themselves within seconds. A song that plays
+  goes on to its end, even if its file is gone.
 - ReplayGain needs tags in the files, which programs such as foobar2000 can add. Songs without them, and all songs
   when it is off, are played exactly as they are in the file.
 
@@ -55,7 +57,8 @@ pulse --join PULSE-...      # on the other computer
 ```
 
 The host lets each one in with y. Then all see one list, with whose each song is. Enter adds a song for everybody,
-A its album, space pauses and n skips; volume and mute are your own. What you do not have is sent to you while it is
+A its album, space pauses and n skips; volume and mute are your own. Songs that someone adds or deletes come and go
+for all. What you do not have is sent to you while it is
 needed, is only in memory, and is gone when you leave. To share less, give a folder: `pulse --jam FOLDER`.
 
 - Others see titles, artists and albums, and can hear those songs while they are in. File names, folders, comments and
@@ -85,6 +88,7 @@ tests and publishes it (`.github/workflows/build.yml`), and installed copies pic
 
 - `stream.blood`: finds frames, decodes, seeks to an exact sample, skips damage
 - `library.blood`: tags, folders, order
+- `refresh.blood`: following what changes in the folders
 - `device.blood`: the sound card
 - `player.blood`: the queue, and songs that follow each other without a gap
 - `cover.blood`, `waveform.blood`: the picture, and the shape of the song in the seek bar

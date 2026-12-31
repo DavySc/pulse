@@ -31,6 +31,8 @@ pub struct Track {
     jam: u64
     owners: u8
     borrowed: bool
+    /// What the file was like when it was read, to see that it has changed.
+    mark: FileMark
 }
 
 pub struct Library {
@@ -118,20 +120,26 @@ fn clean(s: str) -> str {
     out
 }
 
-/// Adds one file; counts it as bad if it is not FLAC.
-pub fn Library.add(mut l: Library, dir: str, file: str) needs { std.sys.Fs } {
+/// What became of adding a file. One that cannot be read now may be all right later.
+@derive(Copy, Eq)
+enum Added { Yes, NotFlac, Unreadable }
+
+/// Adds one file; counts it as bad if it is not FLAC, or cannot be read.
+pub fn Library.add(mut l: Library, dir: str, file: str) -> Added needs { std.sys.Fs } {
     let done = try {
         let fd = std.sys.Fs.open(std.path.join(dir, file), .Read)?
         defer std.sys.Fs.close_quiet(move fd)
+        let mark = mark_of(std.sys.Fs.stat_fd(fd)?)
         let f = read_layout(fd, mut l.buf)?
         fetch(fd, f.tags_at, std.num.min(f.tags_len, TAGS_MAX), mut l.buf)?
-        l.push(dir, file, f, read_tags(l.buf))
-        true
-    } catch { std.sys.IoError { .. } | NotFlac {} => false }
-    if !done { l.bad += 1 }
+        l.push(dir, file, f, read_tags(l.buf), mark)
+        Added.Yes
+    } catch { std.sys.IoError { .. } => .Unreadable, NotFlac {} => .NotFlac }
+    if done != .Yes { l.bad += 1 }
+    done
 }
 
-fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
+fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags, mark: FileMark) {
     let last: Option<Track> = if l.tracks.is_empty() { .None } else { .Some(l.tracks[l.tracks.len() - 1]) }
     let (titled, in_album) = (!t.title.is_empty(), !t.album.is_empty())
     if t.title.is_empty() { t.title = clean(file[0..file.len() - 5]) }
@@ -163,6 +171,7 @@ fn Library.push(mut l: Library, dir: str, file: str, f: Layout, move t: Tags) {
         jam: 0
         owners: 0
         borrowed: false
+        mark
     }
     l.tracks.push(track)
     l.seconds += seconds.to_u64()
@@ -201,7 +210,7 @@ fn Library.borrow_track(mut l: Library, s: Info) {
         album: l.keep(s.album, if last is .Some(p) { .Some(p.album) } else { .None })
         year: s.year, disc: s.disc, number: s.number, channels: s.channels, bits: s.bits, rate: s.rate, seconds
         track_gain: s.track_gain, album_gain: s.album_gain, titled: true, in_album: true, total: s.total, sound: s.sound
-        jam: s.name, owners: s.owners, borrowed: true
+        jam: s.name, owners: s.owners, borrowed: true, mark: FileMark { len: 0, modified: 0 }
     }
     n.album_artist = l.keep_other(s.album_artist, n.artist)
     l.tracks.push(n)
@@ -215,7 +224,7 @@ fn is_flac(name: str) -> bool {
 /// Adds a file, or every FLAC file in and under a folder.
 pub fn Library.scan(mut l: Library, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.stat(path)?.kind is .File {
-        l.add(std.path.parent(path) ?? ".", std.path.file_name(path) ?? path.clone())
+        let _ = l.add(std.path.parent(path) ?? ".", std.path.file_name(path) ?? path.clone())
         return
     }
     let todo: Vec<str> = [path.clone()]
@@ -224,7 +233,7 @@ pub fn Library.scan(mut l: Library, path: str) needs { std.sys.Fs } fails { std.
         // A folder that may not be opened is passed over; the rest of the library still loads.
         for e in std.sys.Fs.list(dir) ?? [] {
             if e.kind is .Dir { todo.push(std.path.join(dir, e.name)) }
-            else if is_flac(e.name) { l.add(dir, e.name) }
+            else if is_flac(e.name) { let _ = l.add(dir, e.name) }
         }
     }
 }

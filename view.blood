@@ -269,6 +269,7 @@ fn draw_foot(th: Theme, a: App, mut g: terminal.Grid, left: u64, right: u64, y: 
     let room = x.saturating_sub(left + 2)
     let (news, urgent) = if a.jam is .Some(j) { j.news() } else { ("", false) }
     if !news.is_empty() && !a.typing { let _ = put(mut g, left, y, room, news, if urgent { bold(th.accent, th.ground) } else { ink(th.soft, th.ground) }) }
+    else if !a.news.is_empty() && !a.typing && std.perf.now_ns() < a.news_until { let _ = put(mut g, left, y, room, a.news, ink(th.accent, th.ground)) }
     else if !p.trouble.is_empty() && !a.typing { let _ = put(mut g, left, y, room, p.trouble, ink(TROUBLE, th.ground)) }
     else if a.typing || !a.needle.is_empty() {
         let end = put(mut g, left, y, room, "/${a.needle}", ink(th.text, th.ground))

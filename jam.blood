@@ -87,6 +87,8 @@ pub struct Party {
     by_sound: Map<(u64, u64), u64>
     loads: Vec<Load> = []
     readings: Vec<Reading> = []
+    /// Songs whose owners have changed, which the others have yet to hear.
+    withdrawn: Vec<u64> = []
     /// For a guest: what to add to the own clock for jam time, and the replies that say so.
     offset: f64 = 0.0
     replies: Vec<(f64, f64)> = []
@@ -392,6 +394,14 @@ fn Party.host_hears(mut p: Party, i: u64, n: Note, now: f64) -> bool needs { std
         return true
     }
     if n.name == "share" { return p.take_shared(i, n) }
+    if n.name == "unshare" {
+        for line in n.lines {
+            let alias = read_name(line) ?? return false
+            if p.infos.find_index({ s => s.aliases.any({ a => a.0 == who && a.1 == alias }) }) is .Some(k) { p.withdraw(who, p.infos[k].name, now) }
+        }
+        p.send_withdrawn()
+        return true
+    }
     if n.name == "want" { return take_want(mut p.peers[i].wants, n) }
     if n.name == "gone" {
         let alias = n.name_of("song") ?? return false
@@ -427,6 +437,101 @@ fn Party.add(mut p: Party, who: u8, song: u64, now: f64) {
     if p.decide(.Add { who, song }, now) is .Done {
         if p.info(song) is .Some(i) { p.notice = "${p.name_of(who)} added ${p.infos[i].title}" }
     }
+}
+
+/// An owner does not have a song any more. Tells the others only after `send_withdrawn`.
+fn Party.withdraw(mut p: Party, who: u8, song: u64, now: f64) {
+    let k = p.info(song) ?? return
+    p.infos[k].owners &= ~who
+    p.infos[k].aliases = [a for a in p.infos[k].aliases if a.0 != who]
+    p.withdrawn.push(song)
+    // If it was still coming in from them, it will not get any further.
+    if p.loads.any({ l => l.song == song && l.from == who && (l.size == 0 || l.bytes.len() < l.size) }) {
+        p.loads.retain { l => l.song != song }
+        let _ = p.decide(.Cut { song }, now)
+    }
+    let _ = p.decide(.Missing { who, song }, now)
+}
+
+/// Tells all whose songs those are now, or that they are nobody's.
+fn Party.send_withdrawn(mut p: Party) {
+    let (out, gone) = ("library", "removed")
+    for song in std.mem.take(mut p.withdrawn) {
+        // It may be out of the list here already, if it was in the queue.
+        if p.info(song) is .Some(k) && p.infos[k].owners != 0 {
+            out.push("\n")
+            out.push(p.infos[k].show())
+        } else { gone.push("\n${show_name(song)}") }
+        if out.len() > 48_000 {
+            p.say_all(out)
+            out = "library"
+        }
+        if gone.len() > 48_000 {
+            p.say_all(gone)
+            gone = "removed"
+        }
+    }
+    if out.len() > 7 { p.say_all(out) }
+    if gone.len() > 7 { p.say_all(gone) }
+    p.clear_away()
+    p.list_changed = true
+}
+
+/// Takes over the own library as it is now: the others see the new songs, and what is gone goes from their lists too.
+/// Says what is different.
+pub fn Party.renew(mut p: Party, move next: Library, now: f64) -> str needs { std.sys.Random } {
+    let moved = moved_to(p.own, next)
+    let what = what_changed(moved, next)
+    let names: Vec<u64> = Vec.filled(next.tracks.len(), 0u64)
+    let gone: Vec<u64> = []
+    for i in 0..moved.len() {
+        // A file with other tags is another song to the others.
+        if moved[i] is .Some(n) && next.tracks[n].mark == p.own.tracks[i].mark { names[n] = p.names[i] } else { gone.push(p.names[i]) }
+    }
+    p.own = move next
+    p.names = move names
+    p.mine = Map.new()
+    p.by_sound = Map.new()
+    p.readings = []
+    let come: Vec<u64> = []
+    for i in 0..p.names.len() {
+        if p.names[i] == 0 {
+            p.names[i] = random_name()
+            come.push(i)
+        }
+        p.mine.insert(p.names[i], i)
+        let sound = p.own.tracks[i].sound
+        if sound[0] != 0 || sound[1] != 0 { p.by_sound.insert((sound[0], sound[1]), i) }
+    }
+    p.list_changed = true
+    if p.hosting {
+        for name in gone { if p.infos.find_index({ s => s.aliases.any({ a => a.0 == JAM_HOST && a.1 == name }) }) is .Some(k) { p.withdraw(JAM_HOST, p.infos[k].name, now) } }
+        p.send_withdrawn()
+        let from = p.infos.len()
+        for i in come {
+            let s = info_of(p.own, p.own.tracks[i], p.names[i], JAM_HOST)
+            if s.total == 0 || p.infos.len() >= SHARED_MAX * 6 { continue }
+            // Someone else may have the very same.
+            if p.infos.find_index({ x => x.is_same(s) }) is .Some(k) {
+                p.infos[k].owners |= JAM_HOST
+                p.infos[k].aliases.push((JAM_HOST, s.name))
+                p.withdrawn.push(p.infos[k].name)
+            } else { p.add_info(move s) }
+        }
+        p.send_withdrawn()
+        p.send_list(0, from)
+    } else if p.seat.place is .In {
+        let out = "unshare"
+        for i in 0..gone.len() {
+            out.push("\n${show_name(gone[i])}")
+            if out.len() > 48_000 || i + 1 == gone.len() {
+                p.ask_host(out)
+                out = "unshare"
+            }
+        }
+        p.share_these(come)
+    }
+    what
 }
 
 /// An owner cannot give a song after all.
@@ -521,6 +626,10 @@ fn Party.guest_hears(mut p: Party, n: Note, now: f64) -> bool {
             }
         }
         p.list_changed = true
+    } else if n.name == "removed" {
+        for line in n.lines { if p.info(read_name(line) ?? return false) is .Some(i) { p.infos[i].owners = 0 } }
+        p.clear_away()
+        p.list_changed = true
     } else if n.name == "state" { return p.take_state(n) }
     else if n.name == "pong" {
         let sent = (n.number("sent") ?? return false).to_f64()
@@ -568,16 +677,18 @@ fn Party.take_state(mut p: Party, n: Note) -> bool {
 }
 
 /// Tells the host what songs there are here: tags only.
-fn Party.share(mut p: Party) {
+fn Party.share(mut p: Party) { p.share_these([i for i in 0..std.num.min(p.own.tracks.len(), SHARED_MAX)]) }
+
+fn Party.share_these(mut p: Party, tracks: Vec<u64>) {
     let out = "share"
-    let n = std.num.min(p.own.tracks.len(), SHARED_MAX)
-    for i in 0..n {
+    for k in 0..tracks.len() {
+        let i = tracks[k]
         let t = p.own.tracks[i]
         if t.total > 0 {
             out.push("\n")
             out.push(info_of(p.own, t, p.names[i], p.who).show())
         }
-        if out.len() > 48_000 || (i + 1 == n && out.len() > 5) {
+        if out.len() > 48_000 || (k + 1 == tracks.len() && out.len() > 5) {
             p.ask_host(out)
             out = "share"
         }
